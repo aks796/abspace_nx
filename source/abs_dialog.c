@@ -39,6 +39,12 @@ static void copy_field(JObj *o, const char *name, char *out, size_t cap) {
   snprintf(out, cap, "%s", v.l ? jni_utf(v.l) : "");
 }
 
+/* The game's rating prompt ("If you like Angry Birds Space, please rate it",
+ * "Love playing Angry Birds? Please rate...": Remind me later / No, thanks /
+ * Rate now) is the one dialog with three buttons. There is no store to rate
+ * the game in: it is answered "No, thanks" (the neutral button, which also
+ * stops the game asking) without being shown. */
+static void answer(int button);
 void abs_dialog_show(JObj *obj) {
   abs_font_init();
   mutexLock(&g_lock);
@@ -55,6 +61,11 @@ void abs_dialog_show(JObj *obj) {
   mutexUnlock(&g_lock);
   debugPrintf("[dialog] \"%s\": \"%.200s\" [%s | %s | %s]\n", D.title, D.message, D.button[0],
               D.button[1], D.button[2]);
+  if (D.button[0][0] && D.button[1][0] && D.button[2][0]) {
+    debugPrintf("[dialog] the rating prompt: \"%s\" without showing it\n", D.button[1]);
+    answer(1);
+    return;
+  }
   if (!abs_font_ready())
     debugPrintf("[dialog] no font to show it with: it will be answered with its first button\n");
 }
@@ -134,10 +145,12 @@ void abs_dialog_input(uint64_t down, int touch, float tx, float ty) {
   for (int i = 0; i < n; i++)
     if (idx[i] == D.sel)
       pos = i;
+  /* the buttons stand right to left: positive, neutral, negative (Android's
+   * order), so left goes towards the negative one (it went the other way) */
   if (down & (HidNpadButton_Left | HidNpadButton_StickLLeft))
-    pos = (pos + n - 1) % n;
-  if (down & (HidNpadButton_Right | HidNpadButton_StickLRight))
     pos = (pos + 1) % n;
+  if (down & (HidNpadButton_Right | HidNpadButton_StickLRight))
+    pos = (pos + n - 1) % n;
   D.sel = idx[pos];
   if (touch && g_btn_valid) {
     for (int i = 0; i < 3; i++)

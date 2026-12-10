@@ -49,7 +49,8 @@ typedef struct {
   char *video_url, *audio_url; /* 720p (or the best under it) H.264 + AAC, fetched in ranges */
   int64_t video_len, audio_len;
   int height;
-  char *prog_url;              /* 360p H.264 + AAC in one file (itag 18): the fallback */
+  char *prog_url;              /* 360p H.264 + AAC in one file (itag 18) ... */
+  int64_t prog_len;            /* ... its size (a HEAD request: the answer does not give it), -1 if not known */
 } AbsYtStreams;
 /* The streams of a YouTube video (its 11-character id). 0 on success; else err. */
 int abs_yt_resolve(const char *video_id, AbsYtStreams *out, char *err, size_t errsz);

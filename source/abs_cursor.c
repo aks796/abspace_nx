@@ -75,7 +75,13 @@ static struct {
   int style;       /* ABS_CURSOR_MENU / _LEVEL / _POINT: which hand */
   u64 click_until; /* a tap just made (the aiming cursor): its click shows */
   float x, y;
+  float scale;     /* the hand's size (the aimed power's: smaller) */
 } g_draw;
+
+/* the hand for a flying bird's aimed power, against the cursor's own: it
+ * points at a spot in the level, and the full-size hand hid what it pointed
+ * at */
+#define AIM_HAND_SCALE 0.7f
 
 static void clamp(void) {
   const float W = (float)abs_surface_w(), H = (float)abs_surface_h();
@@ -205,6 +211,7 @@ void abs_cursor_aim(float lsx, float lsy) {
   mutexLock(&g_lock);
   g_draw.visible = 1;
   g_draw.grab = 0;
+  g_draw.scale = AIM_HAND_SCALE;
   g_draw.x = C.x, g_draw.y = C.y;
   mutexUnlock(&g_lock);
 }
@@ -385,6 +392,7 @@ out:
   mutexLock(&g_lock);
   g_draw.visible = C.visible;
   g_draw.grab = C.tap_prev;
+  g_draw.scale = 1.0f;
   g_draw.x = C.x, g_draw.y = C.y;
   mutexUnlock(&g_lock);
   return say;
@@ -410,14 +418,14 @@ void abs_cursor_draw(void) {
       g_hand[k].rgba = NULL;
     }
     if (g_hand[k].tex) {
-      const float s = H / 768.0f * dcr_config()->cursor_size;
+      const float s = H / 768.0f * dcr_config()->cursor_size * (d.scale > 0 ? d.scale : 1.0f);
       abs_ov_image(g_hand[k].tex, d.x - g_hand[k].px * s, d.y - g_hand[k].py * s, g_hand[k].w * s, g_hand[k].h * s,
                    0xffffffffu);
       return;
     }
   }
   /* no pictures: an arrow, dark outline and white fill (yellow held) */
-  const float s = 1.6f * H / 720.0f * dcr_config()->cursor_size;
+  const float s = 1.6f * H / 720.0f * dcr_config()->cursor_size * (d.scale > 0 ? d.scale : 1.0f);
   static const float arrow[][2] = {{0, 0}, {0, 16}, {4, 12}, {7, 18}, {10, 16.5f}, {7, 10.5f}, {12, 10}};
   for (int pass = 0; pass < 2; pass++) {
     float sc = pass ? s : s * 1.25f;

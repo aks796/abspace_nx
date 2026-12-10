@@ -28,3 +28,5 @@
 /runtime
 # development links in a worktree
 /portlibs32
+/SD_CARD_NRO/
+/SD_CARD_NRO.zip

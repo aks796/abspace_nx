@@ -561,8 +561,14 @@ const JFieldDef jni_field_defs[] = {
     {"android/os/Build$VERSION", "SDK_INT", NULL, 22, NULL},
     {"android/os/Build$VERSION", "CODENAME", NULL, 0, "REL"},
     {"android/os/Build", "MODEL", NULL, 0, "Switch"},
-    {"android/os/Build", "MANUFACTURER", NULL, 0, "Nintendo"},
-    {"android/os/Build", "BRAND", NULL, 0, "Nintendo"},
+    /* a Samsung: the game unlocks its Samsung level, Eggsteroid S (Bonus279:
+     * game.lua initializeGame stores it unlocked when deviceManufacturer,
+     * lower-cased, has "samsung" in it; levelOrder's deviceRestrictions
+     * compare it as is), and shows its button on the Eggsteroids' level
+     * selection (supportedManufacturer). Real Samsungs answer "samsung". The
+     * model stays "Switch": no script reads it, the engine only logs it. */
+    {"android/os/Build", "MANUFACTURER", NULL, 0, "samsung"},
+    {"android/os/Build", "BRAND", NULL, 0, "samsung"},
     {"android/os/Build", "PRODUCT", NULL, 0, "switch"},
     {"android/os/Build", "DEVICE", NULL, 0, "switch"},
     {"android/os/Build", "BOARD", NULL, 0, "tegra"},

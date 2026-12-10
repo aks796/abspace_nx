@@ -91,6 +91,8 @@ typedef struct {
   int npiece, cur;          /* cur: the piece being fetched (-1: none) */
   int64_t cur_have;         /* its bytes so far */
   volatile int done, failed;
+  int refused_from;         /* ranged: YouTube refuses the pieces from this one on (-1: none) */
+  volatile int hold, stop;  /* hold: not fetching yet (the 360p file kept ready); stop: no more */
   int64_t pos;
   Mutex lock;
   CondVar cv;
@@ -101,6 +103,7 @@ typedef struct {
 typedef struct {
   uint8_t *plane[3];
   int stride[3];
+  int w, h;                 /* this picture's size (720p, then 360p after a switch) */
   double pts;
   volatile int ready;
 } Pic;
@@ -112,10 +115,16 @@ static struct {
   int from_yt;
   Thread loader;
   int loader_on;
-  Src src[2];               /* [0] video (or both), [1] audio of a split stream */
+  Src src[3];               /* [0] video (or both), [1] the sound of a split stream, [2] the
+                               360p file kept ready while the split 720p streams play ... */
+  int src_kind[3];          /* ... which of YouTube's links each is (KIND_*: for fresh links) */
+  int split;                /* the 720p streams play; a seek, or their end (YouTube cuts them
+                               off about a minute in), goes over to the 360p file */
+  volatile int need_prog;   /* the reader came to the 720p streams' end */
+  int alloc_w, alloc_h;     /* the pictures' buffers' size */
   int nsrc;
-  AVFormatContext *fmt[2];
-  AVIOContext *io[2];
+  AVFormatContext *fmt[3];
+  AVIOContext *io[3];
   AVCodecContext *vdec, *adec;
   int vs, as;               /* the streams, in fmt[vfmt] / fmt[afmt] */
   int vfmt, afmt;
@@ -140,6 +149,15 @@ static struct {
   int arate;
   double apos;
   volatile int audio_go;
+  /* the sound's clock: the time of the ring's first sound since a start or a
+   * seek, the samples taken from it since, and when they were last taken
+   * (the pictures follow it: they used to follow the console's clock while
+   * the sound went its own way, and the two came apart) */
+  double a_pts0;
+  int64_t a_read;
+  int a_valid;
+  u64 a_tick;
+  u64 av_said;
   float rx, ry, rw, rh;     /* the popup's rectangle (rw <= 0: full screen) */
   int boosted;
   int shown_count, dropped, stalls, seeks;
@@ -180,11 +198,12 @@ static int src_grow(Src *s, int64_t need) {
 /* (lock held) the next piece to fetch: the first missing one from where the
  * reader is, then any before it; -1 when all are in */
 static int next_piece(Src *s) {
+  const int n = s->refused_from >= 0 ? s->refused_from : s->npiece;
   int from = s->pos < s->size ? (int)(s->pos / RANGE) : 0;
-  for (int i = from; i < s->npiece; i++)
+  for (int i = from; i < n; i++)
     if (!s->piece[i])
       return i;
-  for (int i = 0; i < from; i++)
+  for (int i = 0; i < from && i < n; i++)
     if (!s->piece[i])
       return i;
   return -1;
@@ -192,6 +211,7 @@ static int next_piece(Src *s) {
 
 /* YouTube refuses a stream link now and then (403), or it expires: fresh
  * ones from the player API, the same file (its size), as switch-newpipe does */
+enum { KIND_VIDEO, KIND_AUDIO, KIND_PROG };
 static Mutex g_refresh_lock;
 static int refresh_url(Src *s) {
   if (!V.from_yt)
@@ -200,11 +220,12 @@ static int refresh_url(Src *s) {
   AbsYtStreams yt;
   memset(&yt, 0, sizeof yt);
   char err[160];
-  int ok = !V.stop && abs_yt_resolve(V.want, &yt, err, sizeof err) == 0 && yt.video_url;
+  int ok = !V.stop && abs_yt_resolve(V.want, &yt, err, sizeof err) == 0;
   if (ok) {
-    const int video = s == &V.src[0];
-    const char *u = video ? yt.video_url : yt.audio_url;
-    ok = u && (video ? yt.video_len : yt.audio_len) == s->size;
+    const int kind = V.src_kind[s == &V.src[0] ? 0 : 1];
+    const char *u = kind == KIND_VIDEO ? yt.video_url : kind == KIND_AUDIO ? yt.audio_url : yt.prog_url;
+    const int64_t len = kind == KIND_VIDEO ? yt.video_len : kind == KIND_AUDIO ? yt.audio_len : yt.prog_len;
+    ok = u && len == s->size;
     char *copy = ok ? strdup(u) : NULL;
     if (copy) {
       free(s->url);
@@ -221,7 +242,7 @@ static int refresh_url(Src *s) {
 
 static void download_ranged(Src *s, uint8_t *tmp) {
   int tries = 0, refreshed = 0;
-  while (!V.stop) {
+  while (!V.stop && !s->stop) {
     mutexLock(&s->lock);
     const int c = next_piece(s);
     s->cur = c, s->cur_have = 0;
@@ -239,7 +260,7 @@ static void download_ranged(Src *s, uint8_t *tmp) {
     int64_t got = 0;
     if (h && (status == 200 || status == 206)) {
       int r;
-      while (!V.stop && got < len && (r = abs_http_read(h, tmp, 65536)) > 0) {
+      while (!V.stop && !s->stop && got < len && (r = abs_http_read(h, tmp, 65536)) > 0) {
         if (r > len - got)
           r = (int)(len - got);
         memcpy(s->buf + start + got, tmp, (size_t)r);
@@ -262,13 +283,39 @@ static void download_ranged(Src *s, uint8_t *tmp) {
       continue;
     }
     /* broken off: the piece again (what came of it is the same bytes) */
-    if (V.stop)
+    if (V.stop || s->stop)
       break;
+    /* a split 720p stream refused past a piece (YouTube's cut-off about a
+     * minute in, after fresh links too): it ends there -- the reader that
+     * comes to it goes over to the 360p file */
+    if (V.split && s != &V.src[2] && (status == 403 || status == 410) && refreshed >= 1) {
+      mutexLock(&s->lock);
+      s->refused_from = c;
+      s->cur = -1;
+      condvarWakeAll(&s->cv);
+      mutexUnlock(&s->lock);
+      debugPrintf("[video] the %s stream is refused from %lld bytes on (%d%%): its end\n",
+                  s == &V.src[0] ? "720p picture" : "sound", (long long)start, (int)(start * 100 / s->size));
+      continue;
+    }
     if ((status == 403 || status == 410) && refreshed < 4 && refresh_url(s)) {
       refreshed++;
       continue;
     }
     if (++tries >= 4) {
+      if (V.split && s != &V.src[2]) {
+        /* a 720p stream that will not come: it ends here, and the 360p
+         * file goes on from where it stopped */
+        mutexLock(&s->lock);
+        s->refused_from = c;
+        s->cur = -1;
+        condvarWakeAll(&s->cv);
+        mutexUnlock(&s->lock);
+        debugPrintf("[video] download failed at %lld (HTTP %d): the 360p file from there\n",
+                    (long long)(start + got), status);
+        tries = 0;
+        continue;
+      }
       debugPrintf("[video] download failed at %lld (HTTP %d)\n", (long long)(start + got), status);
       s->failed = 1;
       break;
@@ -339,6 +386,11 @@ static void download_whole(Src *s, uint8_t *tmp) {
 
 static void download(void *arg) {
   Src *s = arg;
+  /* (the 360p file kept ready: fetched once the 720p streams play) */
+  mutexLock(&s->lock);
+  while (s->hold && !V.stop && !s->stop)
+    condvarWaitTimeout(&s->cv, &s->lock, 100000000ll);
+  mutexUnlock(&s->lock);
   uint8_t *tmp = malloc(65536);
   if (tmp)
     s->ranged ? download_ranged(s, tmp) : download_whole(s, tmp);
@@ -348,11 +400,13 @@ static void download(void *arg) {
   src_signal(s);
 }
 
-static int src_start(Src *s, const char *url, int64_t size, int ranged) {
+static int src_start(Src *s, const char *url, int64_t size, int ranged, int hold) {
   memset(s, 0, sizeof *s);
   mutexInit(&s->lock);
   condvarInit(&s->cv);
   s->cur = -1;
+  s->refused_from = -1;
+  s->hold = hold;
   size_t n = strlen(url) + 1;
   s->url = malloc(n);
   if (!s->url)
@@ -418,9 +472,16 @@ static int io_read(void *opaque, uint8_t *buf, int n) {
   }
   mutexLock(&s->lock);
   int64_t left;
+  int refused = 0;
   while ((left = src_avail(s, s->pos, n)) <= 0 && !(s->size >= 0 && s->pos >= s->size) &&
-         !(s->done && !s->ranged) && !s->failed && !V.stop)
+         !(s->done && !s->ranged) && !s->failed && !V.stop &&
+         !(refused = s->ranged && s->refused_from >= 0 && s->pos / RANGE >= s->refused_from))
     condvarWaitTimeout(&s->cv, &s->lock, 100000000ll);
+  if (refused && left <= 0) {
+    mutexUnlock(&s->lock);
+    V.need_prog = 1; /* (the loader goes over to the 360p file) */
+    return AVERROR(EIO);
+  }
   int got = 0;
   if (left > 0) {
     got = left < n ? (int)left : n;
@@ -493,12 +554,19 @@ static void put_picture(const AVFrame *f) {
   if (slot < 0)
     return;
   Pic *p = &V.pic[slot];
+  /* rows packed at the picture's own width: the buffers are sized for the
+   * 720p stream, and the 360p file's pictures kept its 1280-wide rows --
+   * rows wider than the picture go up to the textures one at a time
+   * (abs_overlay.c), 720 calls a picture, each waiting on the GPU: every
+   * frame of the game took 185 ms after a switch ("10 fps") */
   for (int i = 0; i < 3; i++) {
     const int pw = i ? (V.w + 1) / 2 : V.w, ph = i ? (V.h + 1) / 2 : V.h;
+    p->stride[i] = pw;
     for (int y = 0; y < ph; y++)
-      memcpy(p->plane[i] + (size_t)y * p->stride[i], f->data[i] + (size_t)y * f->linesize[i], (size_t)pw);
+      memcpy(p->plane[i] + (size_t)y * pw, f->data[i] + (size_t)y * f->linesize[i], (size_t)pw);
   }
   mutexLock(&V.lock);
+  p->w = V.w, p->h = V.h;
   p->pts = pts;
   p->ready = 1;
   mutexUnlock(&V.lock);
@@ -523,6 +591,15 @@ static void put_sound(const AVFrame *f) {
         i = (int)skip;
     }
   }
+  if (!V.a_valid) {
+    const int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+    mutexLock(&V.lock);
+    V.a_pts0 = (ts != AV_NOPTS_VALUE ? (double)ts * V.atb : 0.0) + (double)i / f->sample_rate;
+    V.a_read = 0;
+    V.a_tick = 0;
+    V.a_valid = 1;
+    mutexUnlock(&V.lock);
+  }
   while (i < f->nb_samples && !V.stop && !V.seek_req) {
     mutexLock(&V.lock);
     size_t space = V.ring_cap - 1 - ring_used();
@@ -531,8 +608,11 @@ static void put_sound(const AVFrame *f) {
       svcSleepThread(5000000ll);
       continue;
     }
+    /* (the mixer reads up to ring_w only: written first, then published
+     * once for the lot) */
+    size_t w = V.ring_w;
     for (; i < f->nb_samples && space; i++, space--) {
-      int16_t *d = V.ring + V.ring_w * 2;
+      int16_t *d = V.ring + w * 2;
       for (int c = 0; c < 2; c++) {
         const int k = c < ch ? c : 0;
         float s;
@@ -547,10 +627,11 @@ static void put_sound(const AVFrame *f) {
         int v = (int)(s * 32767.0f);
         d[c] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
       }
-      mutexLock(&V.lock);
-      V.ring_w = (V.ring_w + 1) % V.ring_cap;
-      mutexUnlock(&V.lock);
+      w = (w + 1) % V.ring_cap;
     }
+    mutexLock(&V.lock);
+    V.ring_w = w;
+    mutexUnlock(&V.lock);
   }
 }
 
@@ -576,11 +657,15 @@ int abs_video_mix(int16_t *out, int frames, int rate) {
     while (V.apos >= 1.0 && ring_used() >= 2) {
       V.apos -= 1.0;
       V.ring_r = (V.ring_r + 1) % V.ring_cap;
+      V.a_read++;
     }
   }
+  V.a_tick = armGetSystemTick();
   mutexUnlock(&V.lock);
   return 1;
 }
+
+static double now_s(void);
 
 /* ------------------------------------------------------------ decoding */
 static AVCodecContext *open_decoder(AVStream *st, int video) {
@@ -638,15 +723,86 @@ static int step(int i, AVPacket *pkt, AVFrame *fr) {
   return 1;
 }
 
+/* One file with both (the 360p file, a file on the card): its sound is
+ * decoded as soon as it is read, and its pictures' packets wait in this
+ * queue for a free picture -- read in the file's order and decoded only
+ * while there was room for pictures, the sound (a little behind them in the
+ * file) ran dry, and fell further and further behind the pictures. */
+#define VQ_MAX 512
+static AVPacket *g_vq[VQ_MAX];
+static int g_vq_r, g_vq_n;
+
+static void vq_clear(void) {
+  while (g_vq_n > 0) {
+    av_packet_free(&g_vq[g_vq_r]);
+    g_vq_r = (g_vq_r + 1) % VQ_MAX;
+    g_vq_n--;
+  }
+  g_vq_r = 0;
+}
+
+static void decode(AVCodecContext *dec, const AVPacket *pkt, AVFrame *fr) {
+  if (dec && avcodec_send_packet(dec, pkt) >= 0)
+    while (!V.stop && avcodec_receive_frame(dec, fr) == 0)
+      dec == V.vdec ? put_picture(fr) : put_sound(fr);
+}
+
+/* (one file) the next step: a waiting picture packet when there is room for
+ * a picture; else the next packet read (sound decoded at once, pictures
+ * queued) while the sound has room; at the file's end the decoders give out
+ * what they hold. *rd_end: the file is read to its end. 0 at the end. */
+static int step_one(AVPacket *pkt, AVFrame *fr, int *rd_end) {
+  mutexLock(&V.lock);
+  const int room = free_slot() >= 0;
+  const int sound_room = !V.ring || ring_used() + (size_t)V.arate / 2 < V.ring_cap;
+  mutexUnlock(&V.lock);
+  if (room && g_vq_n > 0) {
+    AVPacket *p = g_vq[g_vq_r];
+    g_vq[g_vq_r] = NULL;
+    g_vq_r = (g_vq_r + 1) % VQ_MAX;
+    g_vq_n--;
+    decode(V.vdec, p, fr);
+    av_packet_free(&p);
+    return 1;
+  }
+  if (!*rd_end && g_vq_n < VQ_MAX && sound_room) {
+    if (av_read_frame(V.fmt[V.vfmt], pkt) < 0) {
+      *rd_end = 1;
+      if (V.adec)
+        decode(V.adec, NULL, fr); /* the sound decoder's last */
+      return 1;
+    }
+    if (pkt->stream_index == V.as && V.adec) {
+      decode(V.adec, pkt, fr);
+    } else if (pkt->stream_index == V.vs) {
+      AVPacket *q = av_packet_alloc();
+      if (q) {
+        av_packet_move_ref(q, pkt);
+        g_vq[(g_vq_r + g_vq_n) % VQ_MAX] = q;
+        g_vq_n++;
+      }
+    }
+    av_packet_unref(pkt);
+    return 1;
+  }
+  if (*rd_end && g_vq_n == 0 && room) {
+    decode(V.vdec, NULL, fr); /* the picture decoder's last */
+    return 0;
+  }
+  svcSleepThread(3000000ll);
+  return 1;
+}
+
 /* (loader) a seek asked for: to the keyframe before it, decoding on from
  * there without showing what comes before; the picture on screen stays
  * until the first one from there, and the clock starts again with it */
 static void do_seek(void) {
+  vq_clear();
   mutexLock(&V.lock);
   const double to = V.seek_to;
   mutexUnlock(&V.lock);
   int ok = av_seek_frame(V.fmt[V.vfmt], V.vs, (int64_t)(to / V.vtb), AVSEEK_FLAG_BACKWARD) >= 0;
-  if (ok && V.nsrc == 2 && V.adec && V.atb > 0)
+  if (ok && V.afmt != V.vfmt && V.adec && V.atb > 0)
     ok = av_seek_frame(V.fmt[V.afmt], V.as, (int64_t)(to / V.atb), AVSEEK_FLAG_BACKWARD) >= 0;
   avcodec_flush_buffers(V.vdec);
   if (V.adec)
@@ -658,6 +814,7 @@ static void do_seek(void) {
   V.ring_r = V.ring_w = 0;
   V.apos = 0;
   V.audio_go = 0;
+  V.a_valid = 0;
   V.started = 0;
   V.stalled = 0;
   V.eof = 0;
@@ -671,6 +828,69 @@ static void do_seek(void) {
 static void set_error(int code, const char *why) {
   debugPrintf("[video] %s\n", why);
   V.state = code;
+}
+
+static void close_fmt(int i) {
+  if (V.fmt[i])
+    avformat_close_input(&V.fmt[i]);
+  if (V.io[i]) {
+    av_freep(&V.io[i]->buffer);
+    avio_context_free(&V.io[i]);
+  }
+}
+
+/* (loader) from the 720p streams over to the 360p file, at `at` seconds: a
+ * seek (the 360p file seeks anywhere; the 720p streams stop about a minute
+ * in), or the 720p streams' end. The picture on screen stays until the first
+ * one from the 360p file; the clock starts again with it. 0, or -1 when the
+ * 360p file cannot be read. */
+static int switch_to_prog(double at, const char *why) {
+  Src *p = &V.src[2];
+  for (int i = 0; i < 2; i++) {
+    V.src[i].stop = 1; /* (their buffers go with the rest at the end) */
+    src_signal(&V.src[i]);
+  }
+  mutexLock(&p->lock);
+  p->hold = 0;
+  condvarWakeAll(&p->cv);
+  mutexUnlock(&p->lock);
+  avcodec_free_context(&V.vdec);
+  avcodec_free_context(&V.adec);
+  close_fmt(0);
+  close_fmt(1);
+  V.split = 0;
+  V.need_prog = 0;
+  if (!open_fmt(2)) {
+    set_error(p->failed ? ABS_VS_ERR_NETWORK : ABS_VS_ERR_DECODE, "the 360p file could not be read");
+    return -1;
+  }
+  V.vfmt = V.afmt = 2;
+  V.vs = av_find_best_stream(V.fmt[2], AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+  V.as = av_find_best_stream(V.fmt[2], AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+  V.vdec = V.vs >= 0 ? open_decoder(V.fmt[2]->streams[V.vs], 1) : NULL;
+  V.adec = V.as >= 0 ? open_decoder(V.fmt[2]->streams[V.as], 0) : NULL;
+  if (!V.vdec || V.vdec->width <= 0 || V.vdec->width > V.alloc_w || V.vdec->height > V.alloc_h) {
+    set_error(ABS_VS_ERR_DECODE, "the 360p file's pictures cannot be shown");
+    return -1;
+  }
+  V.vtb = av_q2d(V.fmt[2]->streams[V.vs]->time_base);
+  V.atb = V.as >= 0 ? av_q2d(V.fmt[2]->streams[V.as]->time_base) : 0;
+  mutexLock(&V.lock);
+  V.w = V.vdec->width, V.h = V.vdec->height;
+  if (V.adec && V.adec->sample_rate > 0 && V.adec->sample_rate != V.arate) {
+    /* a ring for the new rate */
+    free(V.ring);
+    V.arate = V.adec->sample_rate;
+    V.ring_cap = (size_t)(RING_SECONDS * V.arate);
+    V.ring = malloc(V.ring_cap * 4);
+    V.ring_r = V.ring_w = 0;
+  }
+  V.seek_to = at;
+  V.seek_req = 0;
+  mutexUnlock(&V.lock);
+  debugPrintf("[video] over to the 360p file at %.1f s (%s): %dx%d\n", at, why, V.w, V.h);
+  do_seek();
+  return 0;
 }
 
 static void loader(void *arg) {
@@ -693,14 +913,40 @@ static void loader(void *arg) {
     if (V.stop)
       goto out;
     int ok;
-    if (yt.video_url) {
+    V.split = 0;
+    if (yt.video_url && yt.prog_url && yt.prog_len > 0) {
+      /* 720p, from the split streams, and the 360p file kept ready: YouTube
+       * (October 2026) serves the split streams only about a minute in, and
+       * the 360p file whole -- a seek, or the split streams' end, goes over
+       * to it (switch_to_prog); it is fetched once the 720p streams play */
       V.nsrc = 2;
-      ok = src_start(&V.src[0], yt.video_url, yt.video_len, 1) && src_start(&V.src[1], yt.audio_url, yt.audio_len, 1);
+      V.split = 1;
+      V.src_kind[0] = KIND_VIDEO, V.src_kind[1] = KIND_AUDIO, V.src_kind[2] = KIND_PROG;
+      ok = src_start(&V.src[0], yt.video_url, yt.video_len, 1, 0) &&
+           src_start(&V.src[1], yt.audio_url, yt.audio_len, 1, 0) &&
+           src_start(&V.src[2], yt.prog_url, yt.prog_len, 1, 1);
+      debugPrintf("[video] %s: %dp, %lld + %lld bytes; the 360p file (%lld bytes) for seeks and after the "
+                  "first minute\n", V.want, yt.height, (long long)yt.video_len, (long long)yt.audio_len,
+                  (long long)yt.prog_len);
+    } else if (yt.prog_url && yt.prog_len > 0) {
+      /* the 360p file in ranges: served whole; a seek goes straight there */
+      V.nsrc = 1;
+      V.src_kind[0] = KIND_PROG;
+      ok = src_start(&V.src[0], yt.prog_url, yt.prog_len, 1, 0);
+      debugPrintf("[video] %s: 360p, %lld bytes\n", V.want, (long long)yt.prog_len);
+    } else if (yt.video_url) {
+      /* no 360p file: the split streams (as long as YouTube gives them) */
+      V.nsrc = 2;
+      V.src_kind[0] = KIND_VIDEO, V.src_kind[1] = KIND_AUDIO;
+      ok = src_start(&V.src[0], yt.video_url, yt.video_len, 1, 0) &&
+           src_start(&V.src[1], yt.audio_url, yt.audio_len, 1, 0);
       debugPrintf("[video] %s: %dp, %lld + %lld bytes\n", V.want, yt.height, (long long)yt.video_len,
                   (long long)yt.audio_len);
     } else {
+      /* the 360p file, its size not known: from its start */
       V.nsrc = 1;
-      ok = src_start(&V.src[0], yt.prog_url, -1, 0);
+      V.src_kind[0] = KIND_PROG;
+      ok = src_start(&V.src[0], yt.prog_url, -1, 0, 0);
       debugPrintf("[video] %s: 360p\n", V.want);
     }
     if (!ok) {
@@ -747,6 +993,8 @@ static void loader(void *arg) {
                  : st->duration > 0            ? (double)st->duration * V.vtb
                                                : 0;
   }
+  /* (sized for this first stream: the 360p file a switch goes over to is
+   * smaller, and its pictures go in the same buffers) */
   for (int i = 0; i < NSLOT; i++)
     for (int k = 0; k < 3; k++) {
       const int pw = k ? (V.w + 1) / 2 : V.w, ph = k ? (V.h + 1) / 2 : V.h;
@@ -756,6 +1004,7 @@ static void loader(void *arg) {
         goto out;
       }
     }
+  V.alloc_w = V.w, V.alloc_h = V.h;
   if (V.adec) {
     V.arate = V.adec->sample_rate > 0 ? V.adec->sample_rate : 44100;
     mutexLock(&V.lock);
@@ -771,12 +1020,25 @@ static void loader(void *arg) {
   {
     AVPacket *pkt = av_packet_alloc();
     AVFrame *fr = av_frame_alloc();
-    int v_end = 0, a_end = V.nsrc == 1 || !V.adec;
+    int v_end = 0, a_end = V.afmt == V.vfmt || !V.adec;
+    int rd_end = 0;
     V.aeof = a_end;
     while (pkt && fr && !V.stop) {
+      if (V.split && (V.seek_req || V.need_prog)) {
+        /* the 720p streams: a seek, or their end -- the 360p file from here */
+        mutexLock(&V.lock);
+        const int seek = V.seek_req;
+        const double at = seek ? V.seek_to : V.started ? now_s() : V.shown_pts > 0 ? V.shown_pts : 0;
+        mutexUnlock(&V.lock);
+        if (switch_to_prog(at, seek ? "a seek" : "YouTube's 720p streams stop here") < 0)
+          break;
+        v_end = 0, a_end = 1, rd_end = 0;
+        V.aeof = a_end;
+        continue;
+      }
       if (V.seek_req) {
         do_seek();
-        v_end = 0, a_end = V.nsrc == 1 || !V.adec;
+        v_end = 0, a_end = V.afmt == V.vfmt || !V.adec, rd_end = 0;
         V.aeof = a_end;
         continue;
       }
@@ -785,8 +1047,8 @@ static void loader(void *arg) {
         svcSleepThread(10000000ll);
         continue;
       }
-      if (V.nsrc == 1) {
-        if (!step(0, pkt, fr))
+      if (V.afmt == V.vfmt) {
+        if (!step_one(pkt, fr, &rd_end))
           v_end = 1;
         continue;
       }
@@ -796,10 +1058,10 @@ static void loader(void *arg) {
       mutexUnlock(&V.lock);
       int sound_low = !a_end && used < (size_t)V.arate * 2;
       if (sound_low || (!room && !a_end && used < V.ring_cap - (size_t)V.arate)) {
-        if (!step(1, pkt, fr))
+        if (!step(V.afmt, pkt, fr))
           a_end = 1, V.aeof = 1;
       } else if (room && !v_end) {
-        if (!step(0, pkt, fr))
+        if (!step(V.vfmt, pkt, fr))
           v_end = 1;
       } else {
         svcSleepThread(3000000ll);
@@ -817,7 +1079,7 @@ out:
 static void free_all(void) {
   V.stop = 1;
   abs_net_abort_all(); /* a download or the player API waiting on the network lets go */
-  for (int i = 0; i < 2; i++)
+  for (int i = 0; i < 3; i++)
     if (V.src[i].th_on)
       src_signal(&V.src[i]);
   if (V.loader_on) {
@@ -825,21 +1087,16 @@ static void free_all(void) {
     threadClose(&V.loader);
     V.loader_on = 0;
   }
-  for (int i = 0; i < 2; i++)
+  for (int i = 0; i < 3; i++)
     src_free(&V.src[i]);
   mutexLock(&V.lock);
   V.audio_go = 0;
   mutexUnlock(&V.lock);
   avcodec_free_context(&V.vdec);
   avcodec_free_context(&V.adec);
-  for (int i = 0; i < 2; i++) {
-    if (V.fmt[i])
-      avformat_close_input(&V.fmt[i]);
-    if (V.io[i]) {
-      av_freep(&V.io[i]->buffer);
-      avio_context_free(&V.io[i]);
-    }
-  }
+  vq_clear();
+  for (int i = 0; i < 3; i++)
+    close_fmt(i);
   for (int i = 0; i < NSLOT; i++) {
     for (int k = 0; k < 3; k++) {
       free(V.pic[i].plane[k]);
@@ -855,6 +1112,9 @@ static void free_all(void) {
   V.shown = V.uploaded = -1;
   V.vs = V.as = -1;
   V.nsrc = 0;
+  V.split = V.need_prog = 0;
+  V.vfmt = V.afmt = 0;
+  V.a_valid = 0;
   if (V.boosted) {
     dcr_boost_hold(0);
     V.boosted = 0;
@@ -923,6 +1183,40 @@ static void clock_thaw(void) {
 static double now_s(void) {
   u64 t = V.freeze_at ? V.freeze_at : armGetSystemTick();
   return (double)armTicksToNs(t - V.t0) / 1e9;
+}
+
+/* (V.lock held) The pictures follow the sound as it is heard: the time of
+ * the ring's first sound, plus what has been taken from it, plus the time
+ * since (a buffer's worth at most), less audout's queue (abs_audio.c: three
+ * buffers of 1024 frames at 48 kHz, so what is mixed now is heard 64 ms
+ * later). The pictures' clock used to be the console's clock alone: the
+ * sound came 64 ms later than mixed, a seek's sound started a little before
+ * its first picture, and the two came apart ("audio and video seem
+ * desynced"). A little at a time, or at once when far out; a line in the
+ * log every 10 s says how far. */
+#define AO_LATENCY 0.064
+static void follow_sound(void) {
+  if (!V.adec || !V.ring || !V.a_valid || !V.a_tick || V.freeze_at || !V.audio_go || V.arate <= 0)
+    return;
+  if (V.eof && ring_used() < (size_t)(V.arate / 10))
+    return; /* (the sound's end: the pictures run out on the clock) */
+  const u64 now = armGetSystemTick();
+  double since = (double)armTicksToNs(now - V.a_tick) / 1e9;
+  if (since > 0.03)
+    since = 0.03;
+  const double heard = V.a_pts0 + ((double)V.a_read + V.apos) / V.arate + since - AO_LATENCY;
+  if (heard < V.a_pts0)
+    return; /* the first sound is not heard yet */
+  const double err = heard - now_s();
+  const double move = fabs(err) > 0.25 ? err : err * 0.08;
+  if (move > 0)
+    V.t0 -= armNsToTicks((u64)(move * 1e9));
+  else
+    V.t0 += armNsToTicks((u64)(-move * 1e9));
+  if (armTicksToNs(now - V.av_said) > 10000000000ull) {
+    V.av_said = now;
+    debugPrintf("[video] a/v: the sound %+.0f ms from the pictures (the pictures follow it)\n", err * 1000.0);
+  }
 }
 
 static void show_bar(void) { V.bar_until = armGetSystemTick() + armNsToTicks(2500000000ull); }
@@ -1104,11 +1398,17 @@ void abs_video_draw(void) {
       V.audio_go = 1;
       if (!V.seek_req)
         V.seek_pending = 0;
+      if (V.split && V.src[2].hold) {
+        /* the 720p streams play: the 360p file comes in behind them */
+        V.src[2].hold = 0;
+        src_signal(&V.src[2]);
+      }
       if (V.state != ABS_VS_PAUSED)
         V.state = ABS_VS_PLAYING;
       due = cand;
     }
   } else if (V.started) {
+    follow_sound();
     const double t = now_s();
     for (int i = 0; i < NSLOT; i++)
       if (V.pic[i].ready && V.pic[i].pts <= t && (due < 0 || V.pic[i].pts > V.pic[due].pts))
@@ -1150,15 +1450,16 @@ void abs_video_draw(void) {
 
   if (V.shown >= 0) {
     float bx = boxed ? V.rx : 0, by = boxed ? V.ry : 0, bw = boxed ? V.rw : W, bh = boxed ? V.rh : H;
-    float dw = bw, dh = bw * (float)V.h / (float)V.w;
+    Pic *p = &V.pic[V.shown];
+    const int pw = p->w > 0 ? p->w : V.w, ph = p->h > 0 ? p->h : V.h; /* (its own size: 720p or 360p) */
+    float dw = bw, dh = bw * (float)ph / (float)pw;
     if (dh > bh)
-      dh = bh, dw = bh * (float)V.w / (float)V.h;
+      dh = bh, dw = bh * (float)pw / (float)ph;
     if (boxed)
       abs_ov_rect(bx, by, bw, bh, 0x000000ffu);
-    Pic *p = &V.pic[V.shown];
     const uint8_t *planes[3] = {p->plane[0], p->plane[1], p->plane[2]};
     /* a picture goes up to the textures once, however many frames show it */
-    abs_ov_yuv(V.uploaded == V.shown ? NULL : planes, p->stride, V.w, V.h, bx + (bw - dw) * 0.5f,
+    abs_ov_yuv(V.uploaded == V.shown ? NULL : planes, p->stride, pw, ph, bx + (bw - dw) * 0.5f,
                by + (bh - dh) * 0.5f, dw, dh);
     V.uploaded = V.shown;
     const int paused = V.state == ABS_VS_PAUSED;
@@ -1172,7 +1473,7 @@ void abs_video_draw(void) {
     }
     draw_controls(bx, by, bw, bh, waiting, paused || waiting || armGetSystemTick() < V.bar_until);
   }
-  if (V.src[0].failed || V.src[1].failed) {
+  if (V.src[V.vfmt].failed || V.src[V.afmt].failed) {
     if (!started || (!any_left && V.shown >= 0)) {
       finish(ABS_VS_ERR_NETWORK, "the download broke off");
       return;

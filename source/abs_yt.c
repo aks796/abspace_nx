@@ -9,8 +9,15 @@
  *     (itag 140), separate files; abs_video.c fetches them in 1 MiB ranges
  *     ("&range=a-b": whole requests are throttled to about twice real time,
  *     ranges are not);
- *   - 360p H.264 + AAC in one file (itag 18, "ratebypass=yes"): the fallback.
- * Checked against YouTube in September 2026 (tools/test_net.c). MIT.
+ *   - 360p H.264 + AAC in one file (itag 18, "ratebypass=yes").
+ * Checked against YouTube in September 2026 (tools/test_net.c).
+ * October 2026: YouTube serves the separate streams (every video size and
+ * every audio format, the IOS client the same) only for about the first
+ * minute of a video -- past that, HTTP 403 -- so a seek past it, or playing
+ * on, broke the video off ("the download broke off"). The 360p file still
+ * comes whole, in ranges, to its end: abs_video.c plays it, its size from a
+ * HEAD request (the answer does not give it); the split streams are left
+ * for a video without it. MIT.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,6 +133,15 @@ int abs_yt_resolve(const char *video_id, AbsYtStreams *out, char *err, size_t er
     }
   }
   abs_json_free(root);
+  /* the 360p file's size, for fetching it in ranges */
+  out->prog_len = -1;
+  if (out->prog_url) {
+    int hs = 0;
+    AbsHttp *h = abs_http_open("HEAD", out->prog_url, "User-Agent: " ANDROID_UA "\r\n", NULL, 0, &hs);
+    if (h && hs == 200 && abs_http_length(h) > 0)
+      out->prog_len = abs_http_length(h);
+    abs_http_close(h);
+  }
   if (!(out->video_url && out->audio_url)) {
     free(out->video_url), free(out->audio_url);
     out->video_url = out->audio_url = NULL;
@@ -134,7 +150,7 @@ int abs_yt_resolve(const char *video_id, AbsYtStreams *out, char *err, size_t er
     snprintf(err, errsz, "no playable format in the answer");
     return -1;
   }
-  YLOG("%s: %s%dp split%s\n", video_id, out->video_url ? "" : "no ", out->height,
-       out->prog_url ? ", 360p single file" : "");
+  YLOG("%s: %s%dp split%s (%lld bytes)\n", video_id, out->video_url ? "" : "no ", out->height,
+       out->prog_url ? ", 360p single file" : "", (long long)out->prog_len);
   return 0;
 }

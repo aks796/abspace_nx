@@ -20,25 +20,33 @@
  *                  lower the shot, left/right less/more power; the aim then
  *                  stays when the stick is let go. Otherwise left/right move
  *                  the camera to the slingshot / the target.
- *     A            launch the bird; while it flies, its power (tap). A power
- *                  aimed where it is used (the Lazer bird's dash, the Orbital
- *                  Escapade worlds' Iron egg and Pink beam): the hand cursor
- *                  comes out at the bird, the left stick moves it, A uses the
- *                  power there
+ *     A            launch the bird; while it flies, A again: its power (tap).
+ *                  The stick has to come back to the middle before it takes
+ *                  the next bird. A power aimed where it is used (the Lazer
+ *                  bird's dash, the Orbital Escapade worlds' Iron egg and
+ *                  Pink beam): the hand cursor comes out at the bird, the
+ *                  left stick moves it, A uses the power there
  *     B            let go of the bird without shooting (it does not pause)
  *     Right stick  move the camera along the level, as a drag does (it
  *                  stays where it is put); up/down zoom
  *     ZL / ZR      zoom out / in            L  camera: slingshot / target
- *     X (hold)     restart the level        Y  the power-ups bar (it
- *                  starts folded): open / fold   -  the Space Eagle
+ *     Y            the game's camera again: the flying bird, else the
+ *                  slingshot; at the slingshot, the zoom the level started
+ *                  with (Angry Birds Forever's port)
+ *     X (hold)     restart the level
+ *     -            the power-ups bar (it starts folded): open / fold;
+ *                  held half a second, the Space Eagle
  *     +            pause / resume
  *   Menus, the pause page, the level's end
  *     D-pad / left stick  move between the buttons, in 8 directions (a ring
  *                  shaped like the button); past the last level of a page,
  *                  the next page. A popup takes the focus, on its best
- *                  button (the green check). A press it, B back (not on the
- *                  pause page; on the main menu it closes a tab, never quits)
- *     L / ZL, ZR   previous / next page     Right stick  the hand cursor
+ *                  button (the green check). Held, the moves repeat,
+ *                  quickening. A presses the button the way a finger does:
+ *                  in while held, the game acts when it is let go. B back
+ *                  (on the pause page: back to the level; on the main menu
+ *                  it closes a tab, never quits)
+ *     L / ZL, R / ZR  previous / next page   Right stick  the hand cursor
  *   The planets (episode selection): the planet in the middle is focused,
  *     with no ring; left/right turn the carousel, the other directions go to
  *     the buttons (and back to the planet). The tiny planets: the cursor.
@@ -75,6 +83,29 @@
  * cancels the shot, in physics units */
 #define BAND_MAX 5.4f
 #define BAND_CANCEL 3.0f
+/* gamelogic.lua calculateImpulseVectorForBird: the launch grows with the
+ * pull -- the aiming cursor's distance from the slingshot, which the band's
+ * picture stops showing at 5.4 -- up to 10 (2.5 / 0.25): a phone's finger
+ * drawn on past the band's end. A full stretch of the band is 54% of full
+ * power: open space hides it (the bird flies the same line, slower), a
+ * gravity field bends a slow bird down short. The stick's full push now
+ * reaches the cap. */
+#define BAND_POWER 10.0f
+#define PULL_FULL (BAND_POWER / BAND_MAX * 1.02f) /* in stretches of the band */
+/* The stick past this (of its travel beyond the dead zone) is a full
+ * stretch: sticks seldom read 1.0 (a Joy-Con's tops out near 0.9, less on
+ * the diagonals), and the travel ran up to 1.02 stretches only at 1.0 --
+ * a full push came out a few percent short of full power, which the gravity
+ * fields make plain. */
+#define AIM_FULL 0.85f
+/* slingshot.lua's aiming aid (phones): the shot takes the pull from at least
+ * 0.1 s before the finger came off, so a pull that moved within that time
+ * fires short of where it was. The script makes the stick's pull the game's
+ * cursor itself (abs_ctl.lua hook_aim: st->aiming 2), and then A lets go at
+ * once; without it, A lets go once the pull has stood still this long */
+#define AIM_STILL_NS 130000000ull
+/* - held this long: the Space Eagle (a press: the power-ups bar) */
+#define MINUS_HOLD_NS 500000000ull
 
 typedef void (*fn_input)(void *env, void *thiz, jint action, jfloat x, jfloat y, jint id);
 typedef void (*fn_key)(void *env, void *thiz, jint code, jint event, jint unicode, jint device);
@@ -164,8 +195,18 @@ static struct {
   int aiming;      /* our finger holds the bird */
   int held;        /* fine-aimed: the aim stays when the stick is let go */
   float ax, ay;    /* the pull, in units of a full stretch (screen axes) */
+  float lax, lay;  /* ... as last sent */
+  u64 still_at;    /* since when it has not moved */
+  int firing;      /* A pressed: the shot goes once the pull has stood still */
   int returning;   /* stick let go: easing back to the slingshot */
   int pending_up;  /* lift the finger on the next update */
+  int lua_aim;     /* the script makes the pull the game's aiming cursor (abs_lua_set_aim) */
+  int end_drop;    /* the level ended with a bird held: let go next update */
+  int grab_ready;  /* the script was told of the grab: the finger goes down this update */
+  int launched;    /* a bird was just launched: no new grab until the stick rests */
+  u64 launched_at;
+  u64 minus_since; /* - held since (held on: the Space Eagle) */
+  int minus_fired;
   int cam_castle;  /* L: the camera was last sent to the target */
   u64 cam_back_at; /* when the camera was last sent back to the slingshot for a grab */
   /* menus */
@@ -178,6 +219,7 @@ static struct {
   int moved;       /* the player moved the focus on this screen */
   int mcursor;     /* menus: the hand cursor is out (the right stick brought it) */
   int pcur;        /* a level: the aiming cursor is out (a flying bird's aimed power) */
+  int pcur_wait;   /* ... and holds still: the stick that launched is still pushed */
   int carousel;    /* the planet carousel: 1 settled, 2 turning */
   struct {
     char sig[24];
@@ -185,10 +227,16 @@ static struct {
     int kind;
   } mem[MEMS];     /* where the focus was on the last few screens */
   int mem_next;
-  u64 nav_next;    /* stick navigation repeat */
-  int nav_dir;
-  u64 nav_since;   /* the stick has been held this way since */
+  int nav_dir;     /* the direction held (1..8, 0 none) ... */
+  u64 nav_next;    /* ... its next repeat ... */
+  int nav_reps;    /* ... how many so far (they quicken) */
+  u64 nav_since;   /* ... held since */
   u64 nav_last;    /* ... and moved the focus (or turned the carousel) last at */
+  int nav_block;   /* the push that brought the ring back from the hand: not a move */
+  int pushed;      /* the player moved the focus on this screen (then it is brought into view) */
+  u64 hold_key;    /* A held on a button: the finger is down on it until A is let go */
+  u64 press_at;    /* an A press waiting for the screen (a page turning, the screen busy) ... */
+  char press_sig[24]; /* ... on this screen */
   u64 hidden_since; /* the focus went to an item off the screen (its page is turning) */
   u64 turn_since;   /* a level-selection page has been turning since */
   u64 repage;       /* ZL/ZR (or a push past the last item) turned the page: the focus follows */
@@ -272,7 +320,6 @@ static void touchscreen(void) {
 }
 
 /* ------------------------------------------------------------ helpers */
-static inline float stick(s32 v) { return (float)v / 32767.0f; }
 
 static void dz(float *x, float *y, float d) {
   float m = sqrtf(*x * *x + *y * *y);
@@ -312,10 +359,32 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
   }
   if (down & HidNpadButton_Plus)
     abs_lua_command(ABS_CMD_PAUSE);
-  if (down & HidNpadButton_Y)
-    abs_lua_command(ABS_CMD_POWERUPS);
-  if (down & HidNpadButton_Minus)
-    abs_lua_command(ABS_CMD_EAGLE);
+  /* Y: the game's camera again (the bird in the air, else the slingshot;
+   * at the slingshot, the starting zoom) */
+  if (down & HidNpadButton_Y) {
+    S.cam_castle = 0;
+    abs_lua_command(ABS_CMD_CAMERA_DEFAULT);
+  }
+  /* -: the power-ups bar when let go; held, the Space Eagle. With + held
+   * too, neither: + and - held together close the game (the runtime's
+   * rt_applet.c, in an NRO or a collection). */
+  if ((held & HidNpadButton_Minus) && (held & HidNpadButton_Plus))
+    S.minus_fired = 1;
+  if (held & HidNpadButton_Minus) {
+    const u64 now = armGetSystemTick();
+    if (!S.minus_since)
+      S.minus_since = now;
+    if (!S.minus_fired && armTicksToNs(now - S.minus_since) >= MINUS_HOLD_NS) {
+      S.minus_fired = 1;
+      debugPrintf("[level] - held: the Space Eagle\n");
+      abs_lua_command(ABS_CMD_EAGLE);
+    }
+  } else {
+    if (S.minus_since && !S.minus_fired)
+      abs_lua_command(ABS_CMD_POWERUPS);
+    S.minus_since = 0;
+    S.minus_fired = 0;
+  }
   /* X held half a second: restart */
   if (held & HidNpadButton_X) {
     if (!S.x_since)
@@ -341,6 +410,23 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
     sx = -sx, sy = -sy;
   float m = sqrtf(sx * sx + sy * sy);
 
+  const int grab_ready = S.grab_ready;
+  S.grab_ready = 0;
+
+  /* Just launched: the stick that aimed is usually still pushed, and for an
+   * update or two the game still reports the bird as on the slingshot (the
+   * report comes from before the release was seen). Taking the bird again
+   * then put a finger down on it in the air -- and a touch while a bird
+   * flies is its power: the Lazer bird dashed at once, and the hand for its
+   * aim never came. So no grab until the stick has come back to the middle,
+   * and not for 0.4 s in any case; A again is the power (Angry Birds
+   * Forever's port). */
+  if (S.launched) {
+    const u64 now = armGetSystemTick();
+    if (m == 0.0f && armTicksToNs(now - S.launched_at) > 400000000ull)
+      S.launched = 0;
+  }
+
   /* ---- aiming ----
    * Each step is its own update, so the game's Lua sees it as a phone's
    * finger would be seen: the touch lands on the bird (select_bird hit-tests
@@ -356,7 +442,7 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
       S.aiming = S.held = S.returning = S.pending_up = 0;
       return;
     }
-    if (!S.aiming && m > 0.0f && st->mode == ABS_MODE_AIM && !S.real_touch) {
+    if (!S.aiming && m > 0.0f && st->mode == ABS_MODE_AIM && !S.real_touch && !S.launched) {
       if (st->bird_x < 0 || st->bird_y < 0 || st->bird_x > abs_surface_w() || st->bird_y > abs_surface_h()) {
         /* the camera is away from the slingshot: back to it first (a touch
          * can only take a bird it sees) */
@@ -368,20 +454,51 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
         }
         return;
       }
+      /* the script hears of the controller's grab an update before the
+       * finger comes down (abs_lua_set_aim): the game's update_drag asks the
+       * camera to the slingshot from the touch's first update, and the
+       * script may run after the touches -- it moved the view when the
+       * shot was then let go */
+      if (!grab_ready) {
+        S.grab_ready = 1;
+        S.ax = S.ay = 0;
+        return;
+      }
       /* grab the bird where it sits; the pull starts next update */
       syn_down(st->bird_x, st->bird_y);
       S.aiming = 1;
-      S.held = S.returning = 0;
-      S.ax = S.ay = 0;
+      S.held = S.returning = S.firing = S.lua_aim = 0;
+      S.ax = S.ay = S.lax = S.lay = 0;
+      S.still_at = armGetSystemTick();
       return;
     }
     if (S.aiming) {
-      if (down & k_a) {
+      const u64 now = armGetSystemTick();
+      if (st->aiming == 2 && !S.lua_aim) {
+        S.lua_aim = 1;
+        debugPrintf("[level] the stick's pull is the game's aiming cursor\n");
+      }
+      if (S.firing || (down & k_a)) {
         /* launch from where the bird is now (under the cancel limit the
-         * game would put it back: then keep aiming) */
-        if (sqrtf(S.ax * S.ax + S.ay * S.ay) * BAND_MAX > BAND_CANCEL) {
-          syn_up();
-          S.aiming = S.held = S.returning = S.pending_up = 0;
+         * game would put it back: then keep aiming): at once when the
+         * script sets the game's cursor, else once the pull has stood still
+         * for the aiming aid (until then it stays put) */
+        if (S.firing || sqrtf(S.ax * S.ax + S.ay * S.ay) * BAND_MAX > BAND_CANCEL) {
+          if (S.lua_aim || armTicksToNs(now - S.still_at) >= AIM_STILL_NS) {
+            const float len = sqrtf(S.ax * S.ax + S.ay * S.ay);
+            const float p = len * BAND_MAX;
+            debugPrintf("[level] A: launch, pull %.2f (%.0f%% of full power, %.0f deg)%s\n", (double)p,
+                        (double)((p > BAND_POWER ? BAND_POWER : p) / BAND_POWER * 100.0f),
+                        (double)(atan2f(-S.ay, -S.ax) * 57.29578f),
+                        S.lua_aim ? "" : ", through the touch (the game's cursor not set)");
+            syn_up();
+            S.aiming = S.held = S.returning = S.pending_up = S.firing = 0;
+            S.launched = 1;
+            S.launched_at = now;
+            return;
+          }
+          S.firing = 1;
+          syn_move(ox + S.ax * R, oy + S.ay * R);
           return;
         }
       } else if (down & k_b) {
@@ -390,8 +507,8 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
       if (m > 0.0f && !S.returning) {
         /* the stick's travel covers the pulls that fire: just past the
          * cancel limit up to a full stretch */
-        const float lo = (BAND_CANCEL + 0.15f) / BAND_MAX, hi = 1.02f;
-        float want = lo + (hi - lo) * m;
+        const float lo = (BAND_CANCEL + 0.15f) / BAND_MAX, hi = PULL_FULL;
+        float want = lo + (hi - lo) * (m >= AIM_FULL ? 1.0f : m / AIM_FULL);
         float tx = sx / m * want, ty = sy / m * want;
         if (held & HidNpadButton_ZL) {
           /* precision: the stick nudges the aim */
@@ -423,8 +540,8 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
         float fire_x = -S.ax;
         ang += (float)du * 0.0087f * cfg->aim_speed * (fire_x >= 0 ? 1.0f : -1.0f);
         len += (float)dp * 0.01f * cfg->aim_speed;
-        if (len > 1.02f)
-          len = 1.02f;
+        if (len > PULL_FULL)
+          len = PULL_FULL;
         if (len < 0.1f)
           len = 0.1f;
         S.ax = cosf(ang) * len, S.ay = sinf(ang) * len;
@@ -433,14 +550,36 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
       if (S.returning) {
         S.ax *= 0.5f, S.ay *= 0.5f;
         if (fabsf(S.ax) < 0.02f && fabsf(S.ay) < 0.02f) {
-          /* at the slingshot: lift next update, under the cancel limit */
+          /* at the slingshot: lift, under the cancel limit -- once it has
+           * stood there for the aiming aid. slingshot.lua's release cancels
+           * by where the cursor was at least 0.1 s before the finger came
+           * off: lifted at once, that was still well back, and the bird
+           * flew (the stick let go, or B: "it launched without A") */
           S.ax = S.ay = 0;
+          if (S.lax != 0 || S.lay != 0) {
+            S.lax = S.lay = 0;
+            S.still_at = now;
+          }
           syn_move(ox, oy);
-          S.pending_up = 1;
+          if (S.lua_aim || armTicksToNs(now - S.still_at) >= AIM_STILL_NS) {
+            S.pending_up = 1;
+            debugPrintf("[level] the bird let go of, back on the slingshot\n");
+          }
           return;
         }
       }
-      syn_move(ox + S.ax * R, oy + S.ay * R);
+      if (fabsf(S.ax - S.lax) > 0.004f || fabsf(S.ay - S.lay) > 0.004f) {
+        S.lax = S.ax, S.lay = S.ay;
+        S.still_at = now;
+      }
+      float fx = ox + S.ax * R, fy = oy + S.ay * R;
+      if (S.lua_aim) {
+        /* (the shot is the pull itself: the finger only holds the bird,
+         * kept on the screen) */
+        const float W = (float)abs_surface_w() - 1, H = (float)abs_surface_h() - 1;
+        fx = fx < 0 ? 0 : fx > W ? W : fx, fy = fy < 0 ? 0 : fy > H ? H : fy;
+      }
+      syn_move(fx, fy);
       return;
     }
   }
@@ -460,11 +599,17 @@ static void level(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
      * cursor from where the bird was, A uses the power there */
     if (!S.pcur) {
       S.pcur = 1;
+      /* the stick that pulled the bird back is usually still pushed: the
+       * hand stays at the bird until the stick has come back to the middle
+       * (it ran off the way the bird was pulled) */
+      S.pcur_wait = m > 0.0f;
       const float W = (float)abs_surface_w(), H = (float)abs_surface_h();
       int on = st->bird_x >= 0 && st->bird_y >= 0 && st->bird_x < W && st->bird_y < H;
       abs_cursor_aim_start(on ? st->bird_x : W * 0.5f, on ? st->bird_y : H * 0.55f);
     }
-    abs_cursor_aim(lsx, lsy);
+    if (S.pcur_wait && m == 0.0f)
+      S.pcur_wait = 0;
+    abs_cursor_aim(S.pcur_wait ? 0.0f : lsx, S.pcur_wait ? 0.0f : lsy);
     if (down & k_a) {
       float x, y;
       abs_cursor_pos(&x, &y);
@@ -501,6 +646,23 @@ static int nearest(const AbsLuaState *st, float x, float y, unsigned kinds) {
       bd = d, best = i;
   }
   return best;
+}
+
+/* the focusable item on the screen nearest (x, y) (clamped to the screen) */
+static int nearest_visible(const AbsLuaState *st, float x, float y) {
+  const float W = abs_surface_w(), H = abs_surface_h();
+  x = x < 0 ? 0 : x > W ? W : x, y = y < 0 ? 0 : y > H ? H : y;
+  int n = -1;
+  float bd = 1e18f;
+  for (int i = 0; i < st->nbuttons; i++) {
+    const AbsItem *it = &st->buttons[i];
+    if (!(K_FOCUSABLE & K(it->kind)) || !it->vis)
+      continue;
+    float ddx = icx(it) - x, ddy = icy(it) - y, d = ddx * ddx + ddy * ddy;
+    if (d < bd)
+      bd = d, n = i;
+  }
+  return n;
 }
 
 /* the focused item in this frame's list: the same item (its id), or the
@@ -638,29 +800,111 @@ static void screen_changed(const AbsLuaState *st) {
   }
   snprintf(S.sig, sizeof S.sig, "%s", st->sig);
   S.moved = 0;
+  /* (a page turn asked for on the old screen -- a push past its last button
+   * -- is not this one's: once this one settled it would take the focus to
+   * the button nearest where it was; abforever_nx round 15) */
+  S.repage = 0;
+  S.hidden_since = 0;
+  S.pushed = 0;
   for (int i = 0; i < MEMS; i++)
     if (!strcmp(S.mem[i].sig, st->sig)) {
       S.fx = S.mem[i].fx, S.fy = S.mem[i].fy, S.fkind = S.mem[i].kind;
       S.fitem.id = 0;
       S.moved = 1; /* the player's own choice: keep it */
       int n = refind(st);
+      /* (on the screen: the nearest to where it was could be on another
+       * page of levels, and that page was turned to -- the Eggsteroids
+       * opened on their second page) */
+      if (n >= 0 && !st->buttons[n].vis)
+        n = nearest_visible(st, S.fx, S.fy);
       if (n >= 0)
         focus_set(st, n);
+      debugPrintf("[nav] screen %s: %d buttons, the focus back on id %d\n", st->sig, st->nbuttons,
+                  n >= 0 ? S.fitem.id : 0);
       return;
     }
   int n = best_item(st);
   S.focus_on = 0;
   if (n >= 0)
     focus_set(st, n);
+  debugPrintf("[nav] screen %s: %d buttons, the focus on id %d (%.0f,%.0f, priority %d)\n", st->sig, st->nbuttons,
+              n >= 0 ? S.fitem.id : 0, (double)S.fitem.ax, (double)S.fitem.ay, n >= 0 ? S.fitem.prio : -1);
+}
+
+/* A on the focused button: the finger goes down on it, and stays while A
+ * is held (the game shows it pushed in); A let go lifts it, and the game
+ * acts and clicks (abs_input_update) -- Angry Birds Forever's port. A let
+ * go already (a press that waited): a tap. */
+static void press_focus(const AbsLuaState *st, int held, u64 k_a, u64 waited_ns) {
+  if (waited_ns)
+    debugPrintf("[nav] A (waited %llu ms): id %d at %.0f,%.0f on %s\n", (unsigned long long)(waited_ns / 1000000ull),
+                S.fitem.id, (double)S.fitem.ax, (double)S.fitem.ay, st->sig);
+  else
+    debugPrintf("[nav] A: id %d at %.0f,%.0f on %s\n", S.fitem.id, (double)S.fitem.ax, (double)S.fitem.ay, st->sig);
+  if (held) {
+    syn_down(S.fitem.ax, S.fitem.ay);
+    S.hold_key = k_a;
+  } else {
+    syn_tap(S.fitem.ax, S.fitem.ay);
+  }
+}
+
+/* an A press the screen could not take yet (a page turning, the screen
+ * busy, the focused level's page still on its way): kept for this screen
+ * and made once the focused button is on it, up to 1.5 s later -- such a
+ * press used to be dropped ("some buttons took two presses") */
+static void press_wait(const char *sig, const char *why) {
+  S.press_at = armGetSystemTick();
+  snprintf(S.press_sig, sizeof S.press_sig, "%s", sig);
+  debugPrintf("[nav] A waits: %s\n", why);
 }
 
 /* B in the menus: the game's back (on the main menu, abs_ctl.lua's key
- * handler closes the tab that is out and never asks to quit), except on the
- * pause page, where + resumes and B does nothing. */
+ * handler closes the tab that is out and never asks to quit); on the pause
+ * page, back to the level, as + (Angry Birds Forever's port). */
 static void back_press(const AbsLuaState *st) {
-  if (st->mm & 8)
+  S.press_at = 0;
+  if (st->mm & 8) {
+    debugPrintf("[nav] B: back to the level\n");
+    abs_lua_command(ABS_CMD_PAUSE);
     return;
+  }
+  debugPrintf("[nav] B: back on %s\n", st->sig);
   abs_key(KEY_BACK, 1), abs_key(KEY_BACK, 0);
+}
+
+/* The direction held, 1..8 (0: none; 1 right, then clockwise on the
+ * screen): the D-pad's (two together a diagonal), else the left stick's --
+ * past 0.6 to start, kept down to 0.45, and kept while the stick wanders up
+ * to 10 degrees past the next direction's edge, so a held push does not
+ * flicker between two (Angry Birds Forever's port). */
+static int dir_of(int dx, int dy) {
+  static const int k[3][3] = {{6, 5, 4}, {7, 0, 3}, {8, 1, 2}}; /* [dx+1][dy+1] */
+  return k[dx + 1][dy + 1];
+}
+static void dir_vec(int d, float *dx, float *dy) {
+  const float a = (float)(d - 1) * 0.78539816f;
+  *dx = roundf(cosf(a)), *dy = roundf(sinf(a));
+}
+static int held_dir(u64 held, float lsx, float lsy) {
+  const int r = !!(held & HidNpadButton_Right), l = !!(held & HidNpadButton_Left);
+  const int dn = !!(held & HidNpadButton_Down), up = !!(held & HidNpadButton_Up);
+  if (r || l || dn || up)
+    return dir_of(r - l, dn - up);
+  const float m2 = lsx * lsx + lsy * lsy, on = S.nav_dir ? 0.45f : 0.6f;
+  if (m2 < on * on)
+    return 0;
+  const float a = atan2f(-lsy, lsx); /* screen axes */
+  if (S.nav_dir) {
+    float da = a - (float)(S.nav_dir - 1) * 0.78539816f;
+    while (da > 3.14159265f)
+      da -= 6.2831853f;
+    while (da < -3.14159265f)
+      da += 6.2831853f;
+    if (fabsf(da) < 0.5672320f) /* 22.5 + 10 degrees */
+      return S.nav_dir;
+  }
+  return 1 + ((int)lroundf(a / 0.78539816f) + 8) % 8;
 }
 
 /* The planet carousel with the stick: a push turns it at once, holding
@@ -670,6 +914,9 @@ static void back_press(const AbsLuaState *st) {
 #define SPIN_FIRST_NS 300000000ull
 #define SPIN_FAST_NS 180000000ull
 #define SPIN_RAMP_NS 1200000000ull
+#define NAV_FIRST_NS 300000000ull
+#define NAV_REPEAT_NS 130000000.0f
+#define NAV_FAST_NS 50000000.0f
 
 static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float lsy, float rsx, float rsy, u64 k_a,
                   u64 k_b) {
@@ -685,8 +932,7 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
   } else if (S.mcursor && ((down & dpad) || lsx * lsx + lsy * lsy > 0.5f * 0.5f)) {
     S.mcursor = 0;
     abs_cursor_leave();
-    S.nav_dir = 9; /* the push that brought the ring back does not also move it */
-    returned = 1;
+    returned = 1; /* (the push that brought the ring back does not also move it) */
   }
   if (S.mcursor) {
     abs_cursor_update(&g_pad, down, held, rsx, rsy, k_a, k_b, S.real_touch, 1);
@@ -705,7 +951,7 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
     if (!carousel)
       S.repage = armGetSystemTick();
   }
-  if (down & HidNpadButton_ZR) {
+  if (down & (HidNpadButton_R | HidNpadButton_ZR)) {
     abs_lua_command(carousel ? ABS_CMD_ARG(ABS_CMD_SPIN_RIGHT, spin_ms) : ABS_CMD_PAGE_NEXT);
     if (!carousel)
       S.repage = armGetSystemTick();
@@ -714,29 +960,33 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
     abs_lua_command(ABS_CMD_PAUSE);
 
   /* a direction, in 8: the D-pad (two held together make a diagonal), or
-   * the stick with repeat */
+   * the stick; held, it repeats -- the first at once, then after 300 ms
+   * one every 130 ms, quickening to one every 50 ms (the D-pad did not
+   * repeat; Angry Birds Forever's port) */
   float dx = 0, dy = 0;
-  if (down & dpad) {
-    dx = (float)(!!(held & HidNpadButton_Right) - !!(held & HidNpadButton_Left));
-    dy = (float)(!!(held & HidNpadButton_Down) - !!(held & HidNpadButton_Up));
-  } else {
-    int sd = 0;
-    if (lsx * lsx + lsy * lsy > 0.6f * 0.6f) {
-      float a = atan2f(-lsy, lsx); /* screen axes */
-      sd = 1 + ((int)lroundf(a / 0.78539816f) + 8) % 8;
-    }
-    u64 now = armGetSystemTick();
-    if (sd && S.nav_dir == 9) {
-      /* still the push that brought the ring back */
-    } else if (sd && (sd != S.nav_dir || now >= S.nav_next)) {
-      float a = (float)(sd - 1) * 0.78539816f;
-      dx = roundf(cosf(a)), dy = roundf(sinf(a));
-      int spin = carousel && S.fkind == ABS_ITEM_CENTRE && dy == 0;
+  {
+    const u64 now = armGetSystemTick();
+    const int d = held_dir(held, lsx, lsy);
+    if (returned)
+      S.nav_block = 1;
+    if (S.nav_block) {
+      /* the push that brought the ring back from the hand is not a move */
+      if (!d)
+        S.nav_block = 0;
+      S.nav_dir = d;
+    } else if (d != S.nav_dir) {
+      S.nav_dir = d;
+      S.nav_reps = 0;
+      S.nav_since = S.nav_last = now;
+      if (d) {
+        dir_vec(d, &dx, &dy);
+        const int spin = carousel && S.fkind == ABS_ITEM_CENTRE && dy == 0;
+        S.nav_next = now + armNsToTicks(spin ? SPIN_FIRST_NS : NAV_FIRST_NS);
+      }
+    } else if (d && now >= S.nav_next) {
+      dir_vec(d, &dx, &dy);
       u64 wait;
-      if (sd != S.nav_dir) {
-        S.nav_since = now;
-        wait = spin ? SPIN_FIRST_NS : 350000000ull;
-      } else if (spin) {
+      if (carousel && S.fkind == ABS_ITEM_CENTRE && dy == 0) {
         /* held on the carousel: sooner and sooner, to SPIN_FAST_NS after
          * SPIN_RAMP_NS of holding; each turn lasts twice the time since the
          * last, so the planets are still moving when the next is asked for */
@@ -746,28 +996,48 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
         int ms = (int)(armTicksToNs(now - S.nav_last) / 500000ull); /* twice, in ms */
         spin_ms = ms < 200 ? 200 : ms > 400 ? 400 : ms;
       } else {
-        wait = 140000000ull;
+        float iv = NAV_REPEAT_NS * powf(0.84f, (float)S.nav_reps);
+        wait = (u64)(iv < NAV_FAST_NS ? NAV_FAST_NS : iv);
       }
+      S.nav_reps++;
       S.nav_last = now;
       S.nav_next = now + armNsToTicks(wait);
     }
-    if (!sd || S.nav_dir != 9)
-      S.nav_dir = sd;
   }
   int dir = (dx != 0 || dy != 0) && !returned;
   if (dir || (down & k_a)) {
     if (S.touch_mode) {
-      /* back from the touchscreen: show the focus first */
+      /* back from the touchscreen: show the focus first -- on the screen the
+       * finger left. Its button gone off the screen (a finger turned the
+       * level-selection page), the focus comes to the button on the screen
+       * nearest where it was, and the page stays where the finger put it
+       * (the focus was not sent while the finger was in use, so nothing
+       * turned it back: abforever_nx's fix) */
       S.touch_mode = 0;
       dir = 0;
       down &= ~k_a;
+      if (S.focus_on && st->nbuttons > 0 && st->sig[0] && !strcmp(st->sig, S.sig)) {
+        int on = 0;
+        for (int i = 0; i < st->nbuttons; i++)
+          if (S.fitem.id && st->buttons[i].id == S.fitem.id && st->buttons[i].vis)
+            on = 1;
+        const int n = on ? -1 : nearest_visible(st, S.fx, S.fy);
+        if (n >= 0) {
+          focus_set(st, n);
+          debugPrintf("[nav] back from touch: the focus comes to id %d, on the screen\n", S.fitem.id);
+        }
+      }
     }
   }
 
   if (st->nbuttons <= 0 || !st->sig[0] || !strcmp(st->sig, "busy")) {
+    if ((down & k_a) && !strcmp(st->sig, "busy") && S.focus_on && S.sig[0])
+      press_wait(S.sig, "the screen is busy");
     S.focus_on = 0;
-    if ((down & k_a) && st->nbuttons <= 0 && strcmp(st->sig, "busy"))
+    if ((down & k_a) && st->nbuttons <= 0 && strcmp(st->sig, "busy")) {
+      debugPrintf("[nav] A: no buttons on %s: a tap in the middle\n", st->sig);
       syn_tap(abs_surface_w() * 0.5f, abs_surface_h() * 0.5f); /* nothing known to press: the middle */
+    }
     if (down & k_b)
       back_press(st);
     return;
@@ -787,6 +1057,8 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
           focus_set(st, i);
           break;
         }
+      if (down & k_a)
+        press_wait(st->sig, "the page is turning");
       if (down & k_b)
         back_press(st);
       return;
@@ -801,18 +1073,7 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
     if (armTicksToNs(now - S.repage) > 3000000000ull) {
       S.repage = 0;
     } else if (S.focus_on && !S.fitem.vis && !(st->mm & 16) && !strcmp(st->sig, S.sig)) {
-      const float W = abs_surface_w(), H = abs_surface_h();
-      const float x = S.fx < 0 ? 0 : S.fx > W ? W : S.fx, y = S.fy < 0 ? 0 : S.fy > H ? H : S.fy;
-      int n = -1;
-      float bd = 1e18f;
-      for (int i = 0; i < st->nbuttons; i++) {
-        const AbsItem *it = &st->buttons[i];
-        if (!(K_FOCUSABLE & K(it->kind)) || !it->vis)
-          continue;
-        float ddx = icx(it) - x, ddy = icy(it) - y, d = ddx * ddx + ddy * ddy;
-        if (d < bd)
-          bd = d, n = i;
-      }
+      const int n = nearest_visible(st, S.fx, S.fy);
       if (n >= 0)
         focus_set(st, n);
       S.repage = 0;
@@ -828,6 +1089,14 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
     if (cur < 0)
       return;
     focus_set(st, cur);
+  }
+  /* the focus off the screen without the player's doing (a page the game
+   * turned): to the button on the screen nearest it -- it is brought into
+   * view only after a push (abs_input_update) */
+  if (S.focus_on && !S.fitem.vis && !S.pushed && !S.repage && !(st->mm & 16)) {
+    const int n = nearest_visible(st, S.fx, S.fy);
+    if (n >= 0)
+      focus_set(st, n);
   }
   /* until the player moves it, the focus goes to a better first choice when
    * one shows up: the planet, found a few updates after the buttons; a
@@ -853,6 +1122,7 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
   if (dir) {
     int n = -1;
     S.moved = 1;
+    S.pushed = 1;
     S.repage = 0;
     if (carousel && S.fkind == ABS_ITEM_CENTRE && dy == 0) {
       abs_lua_command(ABS_CMD_ARG(dx < 0 ? ABS_CMD_SPIN_LEFT : ABS_CMD_SPIN_RIGHT, spin_ms));
@@ -879,8 +1149,27 @@ static void menus(const AbsLuaState *st, u64 down, u64 held, float lsx, float ls
     if (n >= 0)
       focus_set(st, n);
   }
-  if ((down & k_a) && S.fitem.vis)
-    syn_tap(S.fitem.ax, S.fitem.ay);
+  /* (the planets turning: EpisodeSelection stops them where they are on a
+   * press and picks what is under the finger when it lifts -- between two
+   * planets, nothing) */
+  const int spinning = carousel == 2 && S.fkind == ABS_ITEM_CENTRE;
+  if (S.press_at) {
+    const u64 waited = armTicksToNs(armGetSystemTick() - S.press_at);
+    if (strcmp(S.press_sig, st->sig) || waited > 1500000000ull) {
+      debugPrintf("[nav] A dropped: %s\n", waited > 1500000000ull ? "the button did not come" : "another screen");
+      S.press_at = 0;
+    } else if (S.focus_on && S.fitem.vis && !spinning && !(down & k_a)) {
+      S.press_at = 0;
+      press_focus(st, (held & k_a) != 0, k_a, waited ? waited : 1);
+    }
+  }
+  if (down & k_a) {
+    S.press_at = 0;
+    if (S.fitem.vis && !spinning)
+      press_focus(st, 1, k_a, 0);
+    else if (S.focus_on)
+      press_wait(st->sig, spinning ? "the planets are turning" : "the focused button's page is on its way");
+  }
   if (down & k_b)
     back_press(st);
 }
@@ -891,6 +1180,17 @@ void abs_input_popup_closed(void) {
     S.mcursor = 0;
     abs_cursor_leave();
   }
+}
+
+/* the left stick as left / right for the dialogs' buttons: a push, once
+ * (they read the D-pad's; the stick did nothing -- "the controller couldn't
+ * get to No, thanks") */
+static u64 stick_lr(float lsx) {
+  static int last;
+  const int d = lsx < -0.5f ? -1 : lsx > 0.5f ? 1 : (lsx > -0.3f && lsx < 0.3f) ? 0 : last;
+  const int fire = d != 0 && d != last;
+  last = d;
+  return fire ? (d < 0 ? HidNpadButton_Left : HidNpadButton_Right) : 0;
 }
 
 /* ------------------------------------------------------------- per update */
@@ -916,7 +1216,15 @@ void abs_input_update(void) {
   if (!g_ready)
     return;
   padUpdate(&g_pad);
-  u64 down = padGetButtonsDown(&g_pad), held = padGetButtons(&g_pad);
+  /* (through rt_pad_read: a lone Joy-Con held sideways has its face buttons
+   * as A B X Y, SL / SR as L / R, its + or - as +, its stick's click as ZL,
+   * and its stick as the left one, turned -- read straight, a left Joy-Con
+   * alone had no A, and a right one's stick was the right stick) */
+  static u64 last_held;
+  float sticks[4];
+  u64 held = rt_pad_read(&g_pad, sticks);
+  u64 down = held & ~last_held;
+  last_held = held;
   const u64 k_a = dcr_config()->swap_ab ? HidNpadButton_B : HidNpadButton_A;
   const u64 k_b = dcr_config()->swap_ab ? HidNpadButton_A : HidNpadButton_B;
   int cursor = 0;
@@ -925,8 +1233,13 @@ void abs_input_update(void) {
     g_syn.up_next = 0;
     syn_up();
   }
-  HidAnalogStickState ls = padGetStickPos(&g_pad, 0), rs = padGetStickPos(&g_pad, 1);
-  float lsx = stick(ls.x), lsy = stick(ls.y), rsx = stick(rs.x), rsy = stick(rs.y);
+  if (S.hold_key && !(held & S.hold_key)) {
+    /* a button held with A: let go, the finger lifts and the game acts */
+    S.hold_key = 0;
+    if (g_syn.down && !S.aiming)
+      syn_up();
+  }
+  float lsx = sticks[0], lsy = sticks[1], rsx = sticks[2], rsy = sticks[3];
   dz(&lsx, &lsy, 0.18f);
   dz(&rsx, &rsy, 0.25f);
 
@@ -952,7 +1265,7 @@ void abs_input_update(void) {
     else if (abs_extras_active())
       abs_extras_input(down, held, lsx, lsy, tap, tx, ty);
     else
-      abs_dialog_input(down, tap, tx, ty);
+      abs_dialog_input(down | stick_lr(lsx), tap, tx, ty);
     abs_lua_set_analog(0, 0, 0);
     goto publish;
   }
@@ -966,6 +1279,24 @@ void abs_input_update(void) {
       syn_tap(st.tap_x, st.tap_y);
   }
 
+  /* The level ended (or a popup came over it) with a bird held: it goes back
+   * at once -- the pull to nothing, the finger lifted the update after -- so
+   * the ring goes to the end's skip button as it comes, not once the stick
+   * is let go (SkipButton shows the moment levelCompleted is set) */
+  if (S.aiming && st.mode != ABS_MODE_AIM && st.mode != ABS_MODE_FLIGHT && st.mode != ABS_MODE_WAIT &&
+      st.mode != ABS_MODE_NONE) {
+    if (!S.end_drop) {
+      S.end_drop = 1;
+      S.ax = S.ay = 0;
+      debugPrintf("[level] the level ended with a bird held: it goes back\n");
+    } else {
+      syn_up();
+      S.aiming = S.held = S.returning = S.pending_up = S.firing = 0;
+      S.end_drop = 0;
+    }
+    goto publish;
+  }
+  S.end_drop = 0;
   const int in_level =
       st.mode == ABS_MODE_AIM || st.mode == ABS_MODE_FLIGHT || st.mode == ABS_MODE_WAIT || S.aiming;
   /* R: the controls, in a level (in the menus the right stick brings the
@@ -1007,17 +1338,27 @@ void abs_input_update(void) {
     if (!S.real_touch)
       menus(&st, down, held, lsx, lsy, rsx, rsy, k_a, k_b);
   }
-  if (!in_level || cursor)
+  if (!in_level || cursor) {
     S.pcur = 0;
+    S.minus_since = 0; /* (a - held as a level ended is no press in the next) */
+    S.grab_ready = 0;
+    S.minus_fired = 0;
+  }
   /* which hand: pointing where a power is aimed, open in a level, pointing
    * in the menus */
   abs_cursor_style((S.pcur || (cursor && in_level && st.special == 2)) ? ABS_CURSOR_POINT
                    : in_level                                            ? ABS_CURSOR_LEVEL
                                                                          : ABS_CURSOR_MENU);
-  abs_lua_set_focus(S.focus_on && !S.mcursor && !cursor ? S.fitem.id : 0);
+  /* The script brings the focused button into view (a level on another
+   * page: its page turns) -- once the player has moved the focus on this
+   * screen: a focus put back from memory, near a level on another page,
+   * turned the page by itself. Not while the touchscreen is in use: it
+   * turned a finger's swipe back. */
+  abs_lua_set_focus(S.focus_on && !S.mcursor && !cursor && !S.touch_mode && S.pushed ? S.fitem.id : 0);
   S.carousel = st.carousel;
 
 publish:
+  abs_lua_set_aim(S.aiming || S.grab_ready, S.ax, S.ay);
   mutexLock(&g_draw_lock);
   g_draw.focus_on = S.focus_on && !cursor && !S.mcursor && !S.touch_mode && S.fitem.vis && !abs_extras_active() &&
                     !abs_video_active() && S.fitem.kind != ABS_ITEM_CENTRE; /* the planet: no ring */

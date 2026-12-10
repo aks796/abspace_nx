@@ -206,6 +206,8 @@ static Mutex g_lock;                  /* g_snap, g_cmd */
 static AbsLuaState g_snap;
 static int g_cmds[8], g_ncmds;
 static float g_pan, g_pany, g_zoom;
+static volatile int g_aim_on;
+static volatile float g_aim_x, g_aim_y;
 static volatile int g_focus_id; /* the controller's focused item */
 
 /* One entry per Lua universe (global_State): the script is loaded in each,
@@ -256,6 +258,11 @@ void abs_lua_set_analog(float x, float y, float zoom) {
 void abs_lua_frame_tick(void) { g_want++; }
 
 void abs_lua_set_focus(int id) { g_focus_id = id; }
+
+void abs_lua_set_aim(int on, float ax, float ay) {
+  g_aim_x = ax, g_aim_y = ay;
+  g_aim_on = on;
+}
 
 /* ------------------------------------------------ the script's answer */
 static float next_f(const char **p) {
@@ -493,10 +500,12 @@ static void tick(lua_State *L) {
   }
   int flags = 1 | (cfg->free_purchases ? 2 : 0) | (cfg->planet_info ? 4 : 0) | (online ? 8 : 0) |
               (cfg->froot_loops ? 16 : 0);
-  char chunk[160];
-  int len = snprintf(chunk, sizeof chunk, "return __abs.frame(%d,%.3f,%.3f,%d,%d,%d,%d,%.3f)", cmd,
+  char chunk[200];
+  const int aim = u->is_game && g_aim_on;
+  int len = snprintf(chunk, sizeof chunk, "return __abs.frame(%d,%.3f,%.3f,%d,%d,%d,%d,%.3f,%d,%.4f,%.4f)", cmd,
                      u->is_game ? (double)g_pan : 0.0, u->is_game ? (double)g_zoom : 0.0, flags, cfg->tex_mb,
-                     abs_video_state(), g_focus_id, u->is_game ? (double)g_pany : 0.0);
+                     abs_video_state(), g_focus_id, u->is_game ? (double)g_pany : 0.0, aim,
+                     aim ? (double)g_aim_x : 0.0, aim ? (double)g_aim_y : 0.0);
   if (p_loadbuffer(L, chunk, (size_t)len, "=abs_frame") == 0 && p_pcall(L, 0, 1, 0) == 0) {
     const char *s = p_tolstring(L, -1, NULL);
     if (s)

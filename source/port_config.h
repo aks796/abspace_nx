@@ -16,11 +16,16 @@
 #define PORT_OLD_ROOT_PATHS "/switch/abspace"
 
 /* The APK, by what is in it (any name): it holds the game's library; of
- * several, the one that is this game at the version the port is made for. */
+ * several, the one that is this game at the version the port is made for.
+ * It becomes game.apk, as in the other ports (the one there before
+ * game.apk.previous, other copies *.unused); .setup goes by the entries'
+ * CRCs, so nothing is unpacked again for the new name. */
 #define PORT_APK_DESC "Angry Birds Space HD 2.2.14 (com.rovio.angrybirdsspaceHD, armeabi-v7a)"
 #define PORT_APK_ROLES                                                                        \
-  {.what = "the game", .need = (const char *const[]){"lib/armeabi-v7a/libAngryBirdsSpace.so", NULL}, \
-   .package = "com.rovio.angrybirdsspaceHD", .version_code = 221400, .flags = RT_APK_PACKAGE_BONUS}
+  {.what = "the game", .name = "game.apk",                                                  \
+   .need = (const char *const[]){"lib/armeabi-v7a/libAngryBirdsSpace.so", NULL},            \
+   .package = "com.rovio.angrybirdsspaceHD", .version_code = 221400,                        \
+   .flags = RT_APK_PACKAGE_BONUS | RT_APK_ADOPT}
 #define PORT_LAUNCHER_START_NOTE "(the first start unpacks the game's library from the APK)"
 
 /* ------------------------------------------------------------------ libc */

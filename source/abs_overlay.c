@@ -410,6 +410,11 @@ void abs_ov_yuv(const uint8_t *const planes[3], const int strides[3], int w, int
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   glDisableVertexAttribArray(1);
+  /* (unit 0 again for what comes after: with the picture already up, the
+   * planes were bound 0, 1, 2 and unit 2 was left active -- the time bar's
+   * text then bound its texture to unit 2 and was drawn with the picture's Y
+   * plane from unit 0: garbled, flickering at the pictures' rate) */
+  glActiveTexture(GL_TEXTURE0);
 }
 
 /* -------------------------------------------------------------- text */

@@ -2,7 +2,7 @@
 --
 -- abs_lua.c loads this once per Lua universe (it defines the global table
 -- __abs) and then, once per game update, calls
---     __abs.frame(cmd, pan, zoom, flags, memlimit)
+--     __abs.frame(cmd, pan, zoom, flags, memlimit, vstate, focus, pan_y, aim, ax, ay)
 -- from inside the game's own Lua (a math.* call of the game's). It reads the
 -- game's globals -- the same ones its touch code reads -- and returns what the
 -- port's controls need as one line of tokens:
@@ -14,7 +14,9 @@
 -- play:topic:youtube-id (a video in the popup), vstop (the popup is done with
 -- it), closed (the popup closed), page:LINK (the port's own page, if the
 -- game's popup could not be made), '-' for nothing; clock = the game's own
--- clock (Lua `time`); mm = the main menu's flags (1 it is on screen, 2 its
+-- clock (Lua `time`); aiming = 1 a bird is held, 2 held with the controller's
+-- pull set as the game's aiming cursor (aim = 1: ax, ay, in stretches of the
+-- band, on the screen's axes); mm = the main menu's flags (1 it is on screen, 2 its
 -- left tab is open, 4 its right one); vx..vh = where the popup plays the
 -- video; carousel = 1 on the planet carousel, 2 while it turns; for items:
 -- ax, ay = where to tap, kind 0 button / 2 the planet in the middle of the
@@ -43,7 +45,7 @@ local MAX_LENGTH = 5.4
 local MODE_MENU, MODE_AIM, MODE_FLIGHT, MODE_WAIT, MODE_PAUSED, MODE_ENDED = 1, 2, 3, 4, 5, 6
 local AIMED_POWERS = {LASER = true, GRENADE = true, GRAVITY_DISRUPTOR = true} -- aimed where tapped
 local CMD_SLING, CMD_CASTLE, CMD_PAUSE, CMD_RESTART, CMD_EAGLE, CMD_PAGE_NEXT, CMD_PAGE_PREV,
-      CMD_SPIN_LEFT, CMD_SPIN_RIGHT, CMD_POWERUPS = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+      CMD_SPIN_LEFT, CMD_SPIN_RIGHT, CMD_POWERUPS, CMD_CAMERA_DEFAULT = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 local FLAG_BUTTONS, FLAG_FREE, FLAG_INFO, FLAG_ONLINE, FLAG_KELLOGGS = 1, 2, 4, 8, 16
 local KIND_BUTTON, KIND_SIDE, KIND_CENTRE, KIND_LINK = 0, 1, 2, 3
 
@@ -81,6 +83,8 @@ end
 local frame_no = 0
 local focus_id = 0 -- the controller's focused item
 local popup_open
+local request -- (a line for the port: below)
+local from_bonus = false -- the last level played was an Eggsteroid (hook_last_page)
 
 -- ------------------------------------------------------------ the UI tree
 -- MenuManager.delegateClicks sends every touch to _baseFrame:onPointerEvent
@@ -239,6 +243,28 @@ local function inside(clip, x, y)
 end
 
 local sig_frame -- the topmost frame that takes every touch, this scan
+local notifications_frame -- the menu manager's frame of popups, this scan
+
+-- a frame's class by name (menu.ItemPopup...), for debug.log
+local class_names = setmetatable({}, {__mode = 'k'})
+local function class_name(f)
+  local m = getmetatable(f)
+  if m == nil then return nil end
+  local n = class_names[m]
+  if n == nil then
+    n = false
+    for _, ns in ipairs({menu or false, ui or false, MissionSystem or false}) do
+      if type(ns) == 'table' then
+        for k, v in pairs(ns) do
+          if v == m and type(k) == 'string' then n = k break end
+        end
+      end
+      if n then break end
+    end
+    class_names[m] = n
+  end
+  return n or nil
+end
 
 -- Is f an instance of class c (its metatable chain)?
 local function is_a(f, c)
@@ -362,11 +388,23 @@ collect = function(f, ox, oy, ps, pys, depth, clip, base, sf, grp)
   local before = nitems
   local blocks = false
   local ch = f.children
+  local popups = notifications_frame and f == notifications_frame
   if type(ch) == 'table' then
     local cps, cpys = ps * (num(f.scaleX) or 1), pys * (num(f.scaleY) or 1)
     local cgrp = grp and (grp % 2 == 1 and grp - 1 or grp) -- a tab button's children are the tab's
     for i = #ch, 1, -1 do
+      local had = nitems
       if collect(ch[i], cx, cy, cps, cpys, depth + 1, cclip, base, csf, cgrp) then
+        blocks = true
+        break
+      end
+      -- a popup (the menu manager's notificationsFrame holds them) with
+      -- buttons of its own: what is under it is not reachable, whether or not
+      -- it answers every touch itself (a ui.Frame's own handler only passes
+      -- touches on: New Horizons' network popup; it kept the focus on the
+      -- screen under it)
+      if popups and nitems > had and live(ch[i]) then
+        if not sig_frame then sig_frame = ch[i] end
         blocks = true
         break
       end
@@ -416,6 +454,7 @@ local cmd_focus -- the focus when ZL/ZR last turned a page: left behind
 local page_turn -- the turn under way (page_turn_update)
 local PAGE_SECS = 0.75
 local PAGE_SWEEP = 1e-4
+local flip_why = '' -- who asked, for the log
 local function flip_page(right)
   if levelName ~= 'LevelSelection' then return false end
   -- one turn at a time: the next once the last has come to rest (or a
@@ -454,6 +493,9 @@ local function flip_page(right)
   local x0, x1 = num(cams[at] and cams[at].px), num(cams[nt] and cams[nt].px)
   page_turn = {cam = i, from = from, to = to, sweep = sweep, t0 = num(time), n = 0, last = from, src = at, dest = nt,
                lo = x0 and x1 and math.min(x0, x1), hi = x0 and x1 and math.max(x0, x1), worst = 0}
+  local pages = ls_page_list()
+  request(sfmt('note:%s:_page_%s_to_%s_(%s)', tostring(currentFolder), tostring(pages[at] or at), tostring(pages[nt] or nt),
+               flip_why))
   -- the level's stars stir, as for the game's own turn
   if type(objects) == 'table' and type(objects.levelStars) == 'table' and type(applyImpulse) == 'function' then
     for k, v in pairs(objects.levelStars) do
@@ -482,12 +524,14 @@ local function reveal(id)
     local now = ls_page_now()
     if now and it.page ~= now then
       local mirror = type(mirrorWorldHandler) == 'table' and mirrorWorldHandler.mirror and true or false
+      flip_why = sfmt('the_focus_id_%d_is_on_page_%d', id, it.page)
       flip_page((it.page > now) ~= mirror)
     end
     return
   end
   if type(f) ~= 'table' then
     local cx = (it.x0 + it.x1) * 0.5
+    flip_why = sfmt('the_focus_id_%d_is_off_the_screen', id)
     if cx > sw then flip_page(true) elseif cx < 0 then flip_page(false) end
     return
   end
@@ -875,6 +919,7 @@ local function buttons()
   end
   local b = base_frame()
   local page = b and find_episode_page(b, 0)
+  notifications_frame = mm and call(mm.notificationsFrame, mm)
   local okp, lp = pcall(ls_page_now)
   ls_now = okp and lp or nil
   if b then pcall(collect, b, 0, 0, 1, 1, 0, nil, base_handler(), nil, nil) end
@@ -887,11 +932,26 @@ local function buttons()
                (type(sf) == 'table' and within(sig_frame, sf))) then
     local ok, r = pcall(planets, page)
     if ok then carousel = r end
+    if carousel ~= 0 then from_bonus = false end
   end
   seen = seen_next
-  local sig = sig_frame and ssub(tostring(sig_frame), 8) or 'none'
-  sig = sig:gsub('%s', '')
-  if sig == '' then sig = 'none' end
+  -- the screen's name: the frame's name (or class), and its address -- a
+  -- new popup is a new screen -- as in debug.log
+  local sig = 'none'
+  if sig_frame then
+    local addr = ssub(tostring(sig_frame), 8):gsub('[^%w]', '')
+    local okc, cn = pcall(class_name, sig_frame)
+    local nm = tostring(rawget(sig_frame, 'name') or (okc and cn) or 'frame'):gsub('[^%w_]', '')
+    sig = ssub(nm, 1, 14) .. ':' .. ssub(addr, -6)
+  end
+  -- each episode's level selection a screen of its own (the port keeps
+  -- where the focus was on each screen: one name for all of them took the
+  -- focus to where it had been in another episode, maybe on another page,
+  -- and that page was turned to)
+  if levelName == 'LevelSelection' and not popup_open() then
+    sig = 'L' .. ssub(tostring(currentFolder), 1, 14) .. (sig ~= 'none' and (':' .. ssub(sig, -6)) or '')
+  end
+  notifications_frame = nil
   return nitems, concat(items, ' ', 1, nitems), sig, page, carousel
 end
 
@@ -1005,7 +1065,24 @@ local function dim_pause_page()
   end
 end
 
-local function tap_button(word)
+local tap_button
+-- X held: the level again. Space HD has no restart button on its HUD (only
+-- the pause page's, RESTART_LEVEL), so the button tap found nothing and X did
+-- nothing: the event the pause page's button queues restarts the level from
+-- anywhere in it (GameScene: setLevelLoadingAfterRestartFromPauseMenu). A
+-- restart button on the screen, where there is one, is tapped instead.
+local function restart_level()
+  local x, y = tap_button('restart')
+  if x then return x, y end
+  local em = type(GameSystem) == 'table' and GameSystem.eventManager
+  local ev = type(events) == 'table' and events.EID_LEVEL_RESTART_CLICKED
+  if type(em) == 'table' and type(em.queueEvent) == 'function' and ev then
+    em:queueEvent({id = ev, from = 'Pause'})
+    request('note:X:_the_level_restarts')
+  end
+  return nil
+end
+tap_button = function(word)
   local b = base_frame()
   if not b then return nil end
   local ok, x, y = pcall(find_button, b, 0, 0, 1, 1, word, 0, base_handler())
@@ -1106,6 +1183,160 @@ local function camera(px, py, z)
   end
 end
 
+-- ------------------------------------------------------ the controller's aim
+-- slingshot.lua shoots from the aiming cursor (g_aimingAidCursor.cursorToUse,
+-- physics units), which update_aiming_aid_cursor makes each update from the
+-- finger: where it is now against where it came down, through the camera,
+-- and then -- the phones' aiming aid -- the place it had at least 0.1 s
+-- before. The controller's finger went the same way, and it came out short
+-- or cancelled: at a zoom where the band is 25 pixels long (a gravity
+-- level's view), the cancel limit (3 units) and the stick's lightest shot
+-- (3.15) were less than a pixel apart, and the camera moving under the
+-- finger, a frame behind the port's last look, moved the pull by more. And
+-- every release waited out the 0.1 s. Here the stick's pull (aim: in
+-- stretches of the band, on the screen's axes) is made the cursor itself,
+-- right after the game's own update and before the drag and the release use
+-- it (DefaultMode.handleInputLogic calls them in that order): the band, the
+-- trajectory and the shot follow the stick exactly, whatever the camera
+-- does, and A lets go at once. The finger still holds the bird and lets go,
+-- as before. While the controller holds a bird the camera also stays where
+-- it is: update_drag asks moveToBirdCamera(300) each update, which only
+-- shows once the bird is let go -- a let-go then swept the view toward the
+-- slingshot, a little more each time ("closer and closer").
+local ctl_aim     -- {x, y}: the controller's pull (nil: not the controller's bird)
+local aim_applied -- the pull was made the cursor this update
+local function aim_cursor()
+  local L = levelStartPosition
+  if not ctl_aim or type(L) ~= 'table' or not num(L.x) or not num(L.y) then return nil end
+  local x0, y0 = p2s(L.x, L.y)
+  local x1, y1 = p2s(L.x + 1, L.y)
+  local x2, y2 = p2s(L.x, L.y + 1)
+  if not (x0 and x1 and x2) then return nil end
+  -- a physics unit along each axis, on the screen (mirrored levels too)
+  local a, b, c, d = x1 - x0, x2 - x0, y1 - y0, y2 - y0
+  local det = a * d - b * c
+  if math.abs(det) < 1e-9 then return nil end
+  local sx, sy = ctl_aim.x, ctl_aim.y
+  local len = math.sqrt(sx * sx + sy * sy)
+  if len < 1e-6 then return {x = L.x, y = L.y} end
+  local px, py = (d * sx - b * sy) / det, (a * sy - c * sx) / det -- that way, in physics
+  local k = len * MAX_LENGTH / math.sqrt(px * px + py * py)
+  return {x = L.x + px * k, y = L.y + py * k}
+end
+-- each update: the port's pull (kept until the bird it held is let go: the
+-- release can come in the update after the port's last word); what to
+-- report: 0 no bird held, 1 held, 2 held and the pull made the cursor
+local function aim_frame(aim, ax, ay)
+  if aim == 1 and num(ax) and num(ay) then
+    ctl_aim = {x = ax, y = ay}
+  elseif selectedBird == nil then
+    ctl_aim = nil
+  end
+  local applied = aim_applied
+  aim_applied = false
+  if selectedBird == nil then return 0 end
+  return (ctl_aim and applied) and 2 or 1
+end
+local function hook_aim()
+  local s = slingshot
+  if type(s) ~= 'table' or rawget(s, '__abs_aim') or type(s.update_aiming_aid_cursor) ~= 'function' then return end
+  local orig = s.update_aiming_aid_cursor
+  s.__abs_aim = true
+  s.update_aiming_aid_cursor = function(...)
+    orig(...)
+    if ctl_aim and selectedBird ~= nil and type(g_aimingAidCursor) == 'table' then
+      -- not a tap: DefaultMode counts a touch let go near where it came down
+      -- as one, and a single tap while the view is at the target sweeps it
+      -- to the slingshot a quarter second later (GameScene) -- the stick
+      -- flicked and let go was one: the finger ends at the slingshot, where
+      -- it came down
+      tapStarted = false
+      tapCount = 0
+      local ok, cur = pcall(aim_cursor)
+      if ok and cur then
+        g_aimingAidCursor.cursorToUse = cur
+        aim_applied = true
+      end
+    end
+  end
+end
+local bird_cam_orig
+local function bird_cam(...)
+  if ctl_aim and selectedBird ~= nil then return end
+  if bird_cam_orig then return bird_cam_orig(...) end
+end
+local function hook_bird_camera()
+  local f = moveToBirdCamera
+  if type(f) ~= 'function' or f == bird_cam then return end
+  bird_cam_orig = f
+  moveToBirdCamera = bird_cam
+end
+
+-- Y: the game's own camera again (Angry Birds Forever's port). A bird in
+-- the air: followed. Otherwise the slingshot's view; already there, the
+-- zoom the level started with (the larger of the two ends' scales, which
+-- each end caps at its own: as the level's start and the game's double tap
+-- set it).
+local function game_camera()
+  cam_parked = false
+  isSwipingCamera = false
+  if type(flyingBird) == 'table' and flyingBird.name ~= nil then
+    call(setCameraTargetObject, flyingBird)
+    if type(doItAllCamera) == 'function' then cameraFunction = doItAllCamera end
+    return 'the flying bird'
+  end
+  local b, c = camera_data()
+  local sl = num(cameraAnimationSlider) or 0
+  local at_sling = sl <= 0.02 and (num(cameraAnimationSliderTarget) or 0) == 0 and cameraTargetObject == nil
+  if at_sling and b and num(b.sx) and num(c.sx) then
+    currentZoomedScale = math.max(b.sx, c.sx)
+    maxZoomLevel = true
+    oldZoomLevel = zoomLevel
+    return 'the starting zoom'
+  end
+  call(setCameraTargetObject, nil)
+  call(updatePCCameraPanningToDirection, false)
+  return 'the slingshot'
+end
+
+-- the camera's commands in a level (L / the D-pad, Y)
+local function camera_command(cmd)
+  if cmd == CMD_SLING or cmd == CMD_CASTLE then
+    cam_parked = false
+    call(updatePCCameraPanningToDirection, cmd == CMD_CASTLE)
+  elseif cmd == CMD_CAMERA_DEFAULT then
+    local ok, what = pcall(game_camera)
+    request('note:Y:_' .. (ok and tostring(what) or 'failed'):gsub(' ', '_'))
+  end
+end
+
+-- --------------------------------------------- the level selection's page
+-- A level selection opens on the page of the last level started in its
+-- episode (SettingsWrapper:getLastLevelPage, camera.lua's levelStartCamera;
+-- an eggsteroid found in another episode's level sets the Eggsteroids' too).
+-- The Eggsteroids open on their first page when come to from the planets,
+-- as Angry Birds Forever's Golden Eggs do; back from one of their levels,
+-- on its page. What opened is in debug.log.
+local function track_scene()
+  if levelName ~= 'LevelSelection' and call(isInGameMode) then from_bonus = currentFolder == 'bonus' end
+end
+local function hook_last_page()
+  local SW = SettingsWrapper
+  if type(SW) ~= 'table' or rawget(SW, '__abs_page') or type(SW.getLastLevelPage) ~= 'function' then return end
+  local orig = SW.getLastLevelPage
+  SW.__abs_page = true
+  SW.getLastLevelPage = function(self, folder, ...)
+    local p = orig(self, folder, ...)
+    if folder == 'bonus' and not from_bonus and num(p) and p ~= 0 then
+      request(sfmt('note:bonus:_the_first_page,_from_the_planets_(the_game_had_camera_%d)', p + 1))
+      return 0
+    end
+    request(sfmt('note:%s:_opens_at_camera_%s_(the_last_level_started)', tostring(folder),
+                 num(p) and tostring(p + 1) or tostring(p)))
+    return p
+  end
+end
+
 -- ------------------------------------------------------ free purchases
 -- The store is long gone and the port is offline, so every purchase is
 -- granted the way the store's answer would grant it. iap/Payment.lua asks
@@ -1156,7 +1387,7 @@ end
 -- script reports the rectangle, abs_video.c draws into it, and the states
 -- come back (A.frame's vstate) for the spinner and the messages.
 local reqs = {}
-local function request(r) reqs[#reqs + 1] = r end
+request = function(r) reqs[#reqs + 1] = r end
 local VIDEOS = {}
 local ONLINE = false
 local VSTATE = 0
@@ -1168,7 +1399,10 @@ function A.set_videos(list)
 end
 
 -- id = url.lua's name: {video/topic name, tab title, headline, picture,
--- the picture's sprite group, text, YouTube id of the video it went to}
+-- the picture's sprite group, text, YouTube id of the video it went to}.
+-- The rovers', Deep Impact's, Dawn's, OSIRIS-REx's and Orion's links went to
+-- NASA's web pages: their videos are NASA's own (the NASA, NASA JPL, JPLraw,
+-- NASA Video and NASA Goddard channels).
 local T = {}
 local function topic(id, name, title, sub, icon, group, text, yt)
   T[id] = {id = id, name = name, title = title, sub = sub, icon = icon, group = group, text = text, yt = yt}
@@ -1186,15 +1420,19 @@ topic('CURIOSITY_URL', 'curiosity', 'Curiosity', 'A rover the size of a car', 'B
   'NASA\'s Curiosity rover landed on Mars in August 2012, lowered by a rocket-powered sky crane. It is ' ..
   'still exploring today.', 'zxV7-5Utai0')
 topic('PHOENIX_URL', 'phoenix', 'Phoenix', 'Ice under the Martian soil', 'BLOCKS_ROVER_PHOENIX_1', EG,
-  'Phoenix landed near the north pole of Mars in 2008 and dug up water ice hidden just under the soil.')
+  'Phoenix landed near the north pole of Mars in 2008 and dug up water ice hidden just under the soil.',
+  'yfokc0xdKJU')
 topic('VIKING_URL', 'viking', 'Viking', 'The first pictures from Mars', 'BLOCKS_ROVER_VIKING_1', EG,
-  'In 1976 the two Viking landers sent back the first colour pictures from the surface of Mars.')
+  'In 1976 the two Viking landers sent back the first colour pictures from the surface of Mars.',
+  'uhpQ670XGaM')
 topic('PATHFINDER_URL', 'pathfinder', 'Pathfinder', 'The first wheels on Mars', 'BLOCKS_ROVER_PATHFINDER_1', EG,
-  'In 1997 Pathfinder bounced down on airbags and let out Sojourner, the first rover on another planet.')
+  'In 1997 Pathfinder bounced down on airbags and let out Sojourner, the first rover on another planet.',
+  '3E9BcdFYENg')
 topic('SPIRIT_URL', 'spirit', 'Spirit', 'Built for 90 days', 'BLOCKS_ROVER_SPIRIT_1', EG,
-  'Spirit landed on Mars in 2004 for a 90-day mission and kept exploring for six years.')
+  'Spirit landed on Mars in 2004 for a 90-day mission and kept exploring for six years.', 'F1bfawJoPJ8')
 topic('OPPORTUNITY_URL', 'opportunity', 'Opportunity', 'A marathon on Mars', 'BLOCKS_ROVER_SPIRIT_1', EG,
-  'Also built for 90 days, Opportunity drove on for 14 years and 45 km, longer than a marathon.')
+  'Also built for 90 days, Opportunity drove on for 14 years and 45 km, longer than a marathon.',
+  '1Ll-VHYxWXU')
 topic('BUZZ_APOLLO_URL', 'buzz', 'Apollo 11', 'Buzz Aldrin on the Moon', 'NEW_EPSEL_MISC_NASA_APOLLO', EP,
   'In 1969 Buzz Aldrin became the second person to walk on the Moon. In 2014 he became the Mighty ' ..
   'Buzzard of Beak Impact.')
@@ -1204,15 +1442,18 @@ topic('EUROPA_URL', 'europamoon', 'Europa', 'An ocean under the ice', 'NEW_EPSEL
 topic('NEW_HORIZON_URL', 'newhorizons', 'New Horizons', 'The first close look at Pluto', 'NEW_HORIZONS', 'MENU',
   'After nine years in space, New Horizons flew past Pluto in July 2015 and sent back its first ' ..
   'close-up pictures.', 'k2cRBVgY-ns')
-topic('DEEPIMPACT_URL', 'deepimpact', 'Deep Impact', 'A crash on purpose', nil, nil,
-  'In 2005 Deep Impact crashed a probe into a comet on purpose, to see what lay under its crust.')
+topic('DEEPIMPACT_URL', 'deepimpact', 'Deep Impact', 'A crash on purpose', 'BLOCK_MINER_NASAGEAR2', EG,
+  'In 2005 Deep Impact crashed a probe into a comet on purpose, to see what lay under its crust.',
+  '62ViFp5R_CE')
 topic('DAWN_URL', 'dawn', 'Dawn', 'Two worlds in one trip', 'BLOCK_MINER_NASAGEAR3', EG,
-  'On gentle ion engines, Dawn orbited the giant asteroid Vesta and then the dwarf planet Ceres.')
+  'On gentle ion engines, Dawn orbited the giant asteroid Vesta and then the dwarf planet Ceres.',
+  'a3NF-r98y1M')
 topic('OSIRISREX_URL', 'osirisrex', 'OSIRIS-REx', 'A handful of an asteroid', 'BLOCK_MINER_NASAGEAR5', EG,
-  'OSIRIS-REx grabbed rocks from the asteroid Bennu in 2020 and brought them back to Earth in 2023.')
+  'OSIRIS-REx grabbed rocks from the asteroid Bennu in 2020 and brought them back to Earth in 2023.',
+  'O8R2hsoIgTc')
 topic('ORION_URL', 'orion', 'Orion', 'Back to the Moon', 'BLOCK_MINER_NASAGEAR4', EG,
   'Orion is NASA\'s capsule for taking astronauts back to the Moon. It flew around it without a crew in ' ..
-  '2022.')
+  '2022.', 'jrDv0OdMt5s')
 topic('MERCURY_URL', 'mercury', 'Mercury', 'Closest to the Sun', 'MERCURY', SS,
   'The smallest planet, and the fastest: a year there lasts just 88 days.', 'CL15siZ2pv4')
 topic('VENUS_URL', 'venus', 'Venus', 'The hottest planet', 'VENUS', SS,
@@ -1245,6 +1486,12 @@ topic('PLUTO_URL', 'pluto', 'Pluto', 'A dwarf planet with a heart', 'PLUTO', SS,
   'A dwarf planet since 2006, with mountains of ice and a giant heart-shaped glacier.', 'auELpHRpYy0')
 topic('COMETS_URL', 'comet', 'Comets', 'Dirty snowballs', 'HALLEYS_COMET', SS,
   'Balls of ice and dust. Near the Sun they grow glowing tails millions of km long.', 'XEvUYerv6SI')
+-- Eggsteroid S's level-end button: "Visit Samsung GALAXY Note site!" (url.lua's
+-- galaxyvideo link, through Rovio's redirect, now gone): the Galaxy Note's
+-- video
+topic('SAMSUNG_URL', 'galaxyvideo', 'Samsung', 'Eggsteroid S', 'SAMSUNG_BUTTON_1', 'MENU',
+  'Eggsteroid S was a gift to owners of Samsung Galaxy phones. This button opened Samsung\'s Galaxy Note ' ..
+  'site and its video.', 'e1D34AIuXiY')
 topic('MOVIE_URL', 'spacetrailer', 'Trailer', 'Angry Birds Space', 'BTN_VIDEO', 'BUTTONS',
   'The pigs have stolen the eggs again, and this time they took them into space.', 'Zc-XlVLHJDo')
 topic('TOONS_URL', 'toons', 'Toons', 'Angry Birds Toons', nil, nil,
@@ -1796,11 +2043,16 @@ local function housekeeping(flags, memlimit)
   pcall(fold_powerup_bar)
   pcall(hook_eagle_score)
   pcall(dim_pause_page)
+  pcall(hook_aim)
+  pcall(hook_bird_camera)
+  pcall(track_scene)
+  pcall(hook_last_page)
   pcall(memory, memlimit or 0)
 end
 
-function A.frame(cmd, p, z, flags, memlimit, vstate, focus, py)
+function A.frame(cmd, p, z, flags, memlimit, vstate, focus, py, aim, ax, ay)
   frame_no = frame_no + 1
+  local held = aim_frame(aim, ax, ay)
   -- a command may carry a number (C: cmd + n * 256): a carousel turn's time in ms
   local cmd_arg = 0
   if type(cmd) == 'number' and cmd >= 256 then
@@ -1854,7 +2106,7 @@ function A.frame(cmd, p, z, flags, memlimit, vstate, focus, py)
           if x then bx, by = x / sw, y / sh end
         end
       end
-      aiming = (selectedBird ~= nil) and 1 or 0
+      aiming = held
       special = (flyingBird ~= nil and birdSpecialtyAvailable == true) and 1 or 0
       -- a power aimed where it is tapped (the Lazer bird's dash; the Orbital
       -- Escapade worlds' Iron bird egg and Pink bird beam): 2, and the
@@ -1882,15 +2134,12 @@ function A.frame(cmd, p, z, flags, memlimit, vstate, focus, py)
       if mode ~= MODE_FLIGHT and aiming == 1 then mode = MODE_AIM end
       if mode == MODE_FLIGHT and fbx then bx, by = fbx, fby end
       pcall(camera, p or 0, py or 0, z or 0)
-      if cmd == CMD_SLING or cmd == CMD_CASTLE then
-        cam_parked = false
-        call(updatePCCameraPanningToDirection, cmd == CMD_CASTLE)
-      end
+      camera_command(cmd)
     end
     if cmd == CMD_PAUSE then
       call(togglePausePage)
     elseif cmd == CMD_RESTART then
-      local x, y = tap_button('restart')
+      local x, y = restart_level()
       if x then tx, ty = x, y end
     elseif cmd == CMD_POWERUPS then
       -- the power-ups bar: open or fold it, as its lightning button does
@@ -1928,6 +2177,7 @@ function A.frame(cmd, p, z, flags, memlimit, vstate, focus, py)
   elseif cmd == CMD_PAGE_NEXT or cmd == CMD_PAGE_PREV then
     local b = base_frame()
     local pg = b and find_pager(b, 0)
+    flip_why = 'ZL/ZR,_or_a_push_past_the_last_level'
     if not pg then flip_page(cmd == CMD_PAGE_NEXT) end
     cmd_focus = focus
     if pg then

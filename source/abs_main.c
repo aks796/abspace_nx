@@ -17,9 +17,9 @@
 
 const char *port_apk_help(void) {
   return "Copy the APK of your own Angry Birds Space HD (com.rovio.angrybirdsspaceHD,\n"
-         "2.2.14, armeabi-v7a) into that folder, under any name ending in .apk:\n"
-         "the game reads its data from it, and its library is unpacked from it\n"
-         "on the first launch.";
+         "2.2.14, armeabi-v7a) into that folder, under any name: it is renamed\n"
+         "game.apk. The game reads its data from it, and its library is unpacked\n"
+         "from it on the first launch.";
 }
 
 /* The runtime's default would run the shared audout test; abs_audio.c has

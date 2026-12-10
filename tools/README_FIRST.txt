@@ -6,11 +6,15 @@ contains no game data: you supply the APK of a copy you own.
 
 1. Copy switch/abspace_nx/ to the SD card.
 2. Put your APK of Angry Birds Space HD 2.2.14 (com.rovio.angrybirdsspaceHD,
-   armeabi-v7a) in sd:/switch/abspace_nx/. Any file name ending in .apk.
+   armeabi-v7a) in sd:/switch/abspace_nx/, under any file name: it is
+   renamed game.apk.
 3. In sphaira: Homebrew > Angry Birds Space > Install Forwarder.
 4. Launch the new Angry Birds Space icon on the HOME menu. The first start
    installs the game program for that icon, restarts, and unpacks the game's
    library from the APK (once).
+
+With a sphaira that runs 32-bit NROs, the other download (abspace_nx_nro.zip)
+is the game itself as an NRO, with no launcher.
 
 Updating from an older build (folder sd:/switch/abspace): copy abspace_nx.nro
 into that old folder and start the game from its usual icon. It updates

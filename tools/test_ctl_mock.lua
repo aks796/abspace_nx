@@ -504,10 +504,17 @@ url.prompt('MOVIE_URL')
 pop = notifications:getChild('absInfoPopup')
 check(pop and pop:getChild('watchVideo') ~= nil, 'links: the trailer has its video')
 if pop then pop:close() end
-url.prompt('SPIRIT_URL') -- no video: no button, no hint
+url.prompt('FACEBOOK_URL') -- no video: no button, no hint
 pop = notifications:getChild('absInfoPopup')
-check(pop and not pop:getChild('watchVideo') and not pop:getChild('hint'), 'links: no video, no button, no hint (Spirit)')
+check(pop and not pop:getChild('watchVideo') and not pop:getChild('hint'), 'links: no video, no button, no hint (Facebook)')
 if pop then pop:close() end
+for _, id in ipairs({'PHOENIX_URL', 'VIKING_URL', 'PATHFINDER_URL', 'SPIRIT_URL', 'OPPORTUNITY_URL', 'DEEPIMPACT_URL',
+                     'DAWN_URL', 'OSIRISREX_URL', 'ORION_URL', 'SAMSUNG_URL'}) do
+  url.prompt(id)
+  pop = notifications:getChild('absInfoPopup')
+  check(pop and pop:getChild('watchVideo') ~= nil, 'links: ' .. id .. ' has its video')
+  if pop then pop:close() end
+end
 __abs.frame(0, 0, 0, 5, 0) -- offline
 url.prompt('MERCURY_URL')
 pop = notifications:getChild('absInfoPopup')
@@ -797,6 +804,162 @@ do
   f = {} for w in __abs.frame(0, 0, 0, 5, 0):gmatch('%S+') do f[#f + 1] = w end
   check(turning and tonumber(f[18]) % 32 < 16, 'level selection: a turning page reported, then at rest')
   cameraAnimationSlider, sweepSpeed, levelName = sl, ss, ln
+end
+
+-- the controller's pull made the game's aiming cursor (physics units, right
+-- after the game's own update), kept until the bird is let go; the camera
+-- stays while the controller holds a bird
+do
+  local function fields(line) local f = {} for w in line:gmatch('%S+') do f[#f + 1] = w end return f end
+  local saved = {currentBirdName, birdReady, flyingBird, birdSpecialtyAvailable, selectedBird}
+  currentBirdName, birdReady, flyingBird, birdSpecialtyAvailable = 'bird1', true, nil, false
+  isInGameMode = function() return true end
+  levelStartPosition = {x = 10, y = 19}
+  g_aimingAidCursor = {}
+  local game_cur = {x = 99, y = 99}
+  slingshot = {update_aiming_aid_cursor = function(dt, t) g_aimingAidCursor.cursorToUse = game_cur end}
+  local swept = 0
+  moveToBirdCamera = function(v) swept = swept + 1 end
+  __abs.frame(0, 0, 0, 1, 0) -- (the hooks go in)
+  selectedBird = {name = 'bird1'}
+  __abs.frame(0, 0, 0, 1, 0, 0, 0, 0, 1, -1.0, 0.5)
+  slingshot.update_aiming_aid_cursor(1 / 60, 1)
+  local c = g_aimingAidCursor.cursorToUse
+  check(c ~= game_cur and math.abs(c.x - (10 - 5.4)) < 1e-4 and math.abs(c.y - (19 + 2.7)) < 1e-4,
+        'aim: the pull is the cursor, in physics units (' .. c.x .. ', ' .. c.y .. ')')
+  tapStarted, tapCount = true, 1
+  slingshot.update_aiming_aid_cursor(1 / 60, 1)
+  check(tapStarted == false and tapCount == 0, 'aim: the controller\'s touch is no tap (no sweep to the slingshot)')
+  moveToBirdCamera(300)
+  check(swept == 0, 'aim: the camera stays while the controller holds the bird')
+  local f = fields(__abs.frame(0, 0, 0, 1, 0, 0, 0, 0, 1, -1.0, 0.5))
+  check(f[11] == '2', 'aim: reported as set (aiming ' .. tostring(f[11]) .. ')')
+  -- let go (A): the port stops sending; the release comes in the next update
+  __abs.frame(0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+  slingshot.update_aiming_aid_cursor(1 / 60, 1)
+  c = g_aimingAidCursor.cursorToUse
+  check(c ~= game_cur and math.abs(c.x - 4.6) < 1e-4, 'aim: kept until the release takes it')
+  selectedBird = nil
+  f = fields(__abs.frame(0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0))
+  selectedBird = {name = 'bird2'} -- a finger takes the next one
+  slingshot.update_aiming_aid_cursor(1 / 60, 1)
+  check(f[11] == '0' and g_aimingAidCursor.cursorToUse == game_cur, 'aim: a finger\'s bird is the game\'s own')
+  moveToBirdCamera(300)
+  check(swept == 1, 'aim: a finger\'s grab moves the camera, as the game does')
+  -- a mirrored level: the screen's left is physics' right
+  local p2s_saved = physicsToScreenTransform
+  physicsToScreenTransform = function(x, y) return 1000 - x * 15, y * 15 end
+  selectedBird = {name = 'bird1'}
+  __abs.frame(0, 0, 0, 1, 0, 0, 0, 0, 1, -1.0, 0)
+  slingshot.update_aiming_aid_cursor(1 / 60, 1)
+  c = g_aimingAidCursor.cursorToUse
+  check(math.abs(c.x - (10 + 5.4)) < 1e-4 and math.abs(c.y - 19) < 1e-4, 'aim: mirrored, the same pull on the screen')
+  -- full power: 1.89 stretches
+  __abs.frame(0, 0, 0, 1, 0, 0, 0, 0, 1, -1.889, 0)
+  slingshot.update_aiming_aid_cursor(1 / 60, 1)
+  c = g_aimingAidCursor.cursorToUse
+  check(math.abs((c.x - 10) - 1.889 * 5.4) < 1e-3, 'aim: a full push, 10.2 units')
+  physicsToScreenTransform = p2s_saved
+  selectedBird = nil
+  __abs.frame(0, 0, 0, 1, 0)
+  currentBirdName, birdReady, flyingBird, birdSpecialtyAvailable, selectedBird =
+    saved[1], saved[2], saved[3], saved[4], saved[5]
+end
+
+-- Y: the game's camera -- the bird in the air; else the slingshot; there, the
+-- zoom the level started with
+do
+  local target, panned
+  isInGameMode = function() return true end
+  setCameraTargetObject = function(o) target = o end
+  updatePCCameraPanningToDirection = function(d) panned = d end
+  flyingBird = {name = 'bird1', x = 10, y = 10}
+  local r = items_of(__abs.frame(11, 0, 0, 1, 0))
+  check(target == flyingBird and r.req:find('Y:_the_flying_bird', 1, true), 'Y: a bird in the air is followed (' .. r.req .. ')')
+  flyingBird = nil
+  cameraAnimationSlider, cameraAnimationSliderTarget, cameraTargetObject = 0.7, 1, nil
+  r = items_of(__abs.frame(11, 0, 0, 1, 0))
+  check(panned == false and r.req:find('Y:_the_slingshot', 1, true), 'Y: away from it, the slingshot\'s view')
+  cameraAnimationSlider, cameraAnimationSliderTarget, currentZoomedScale = 0, 0, 0.5
+  r = items_of(__abs.frame(11, 0, 0, 1, 0))
+  check(currentZoomedScale == 1.0 and maxZoomLevel == true, 'Y: at the slingshot, the starting zoom (' .. currentZoomedScale .. ')')
+end
+
+-- the level selection's first page: the Eggsteroids from the planets on
+-- their first; back from one of their levels, the game's; other episodes
+-- the game's
+do
+  SettingsWrapper = {getLastLevelPage = function(self, folder) return 2 end}
+  local ln, cf = levelName, currentFolder
+  levelName, currentFolder = 'Level5', 'theme1'
+  __abs.frame(0, 0, 0, 1, 0)
+  check(SettingsWrapper:getLastLevelPage('bonus') == 0, 'pages: the Eggsteroids open on their first page')
+  check(SettingsWrapper:getLastLevelPage('theme1') == 2, 'pages: an episode on the game\'s page')
+  currentFolder = 'bonus'
+  __abs.frame(0, 0, 0, 1, 0)
+  check(SettingsWrapper:getLastLevelPage('bonus') == 2, 'pages: back from an Eggsteroid, on its page')
+  -- each episode's level selection a screen of its own
+  levelName, currentFolder = 'LevelSelection', 'theme1'
+  isInGameMode = function() return false end
+  local r = items_of(__abs.frame(0, 0, 0, 1, 0))
+  check(r.sig:sub(1, 7) == 'Ltheme1' and #r.sig <= 23, 'pages: the screen named after its episode (' .. r.sig .. ')')
+  levelName, currentFolder = ln, cf
+end
+
+-- a popup that only passes touches on (ui.Frame's own handler: New Horizons'
+-- network popup): with buttons of its own, it hides the screen under it
+do
+  local mm = GameSystem.menuManager
+  local saved = {mm._baseFrame, mm.getRoot, mm.notificationsFrame, isInGameMode, mm.allowInput, mm.sceneChanging}
+  local pg = frame{name = 'screen', children = {
+    button{x = 100, y = 100, w = 80, h = 40, returnValue = 'PLAY'},
+    button{x = 300, y = 100, w = 80, h = 40, returnValue = 'SHOP'}}}
+  local nf = frame{name = 'notificationsFrame'}
+  local bf = frame{name = 'base', children = {pg, nf}}
+  bf:onEntry()
+  mm._baseFrame, mm.allowInput, mm.sceneChanging = bf, true, false
+  mm.getRoot = function() return pg end
+  mm.notificationsFrame = function() return nf end
+  isInGameMode = function() return false end
+  local base_n = items_of(__abs.frame(0, 0, 0, 1, 0)).n
+  local pop = frame{name = 'networkDown', children = {button{x = 400, y = 400, w = 120, h = 60, returnValue = 'CLOSE'}}}
+  nf:addChild(pop)
+  local r = items_of(__abs.frame(0, 0, 0, 1, 0))
+  check(base_n == 2 and r.n == 1 and r.sig:sub(1, 12) == 'networkDown:',
+        'popups: a passing-on popup with a button hides the screen (' .. r.n .. ' items, ' .. r.sig .. ')')
+  pop:removeSelf()
+  local toast = frame{name = 'toast'}
+  nf:addChild(toast)
+  r = items_of(__abs.frame(0, 0, 0, 1, 0))
+  check(r.n == base_n, 'popups: one without buttons (a toast) does not (' .. r.n .. ' items, ' .. base_n .. ' without it)')
+  toast:removeSelf()
+  mm._baseFrame, mm.getRoot, mm.notificationsFrame, isInGameMode, mm.allowInput, mm.sceneChanging =
+    saved[1], saved[2], saved[3], saved[4], saved[5], saved[6]
+end
+
+-- X held: a restart button on the screen is tapped; without one (Space HD's
+-- HUD has none: only the pause page's), the pause page's event is queued
+do
+  local mm = GameSystem.menuManager
+  local saved = {mm._baseFrame, mm.getRoot, isInGameMode, events, mm.eventManager, GameSystem.eventManager}
+  local hud = frame{name = 'gameHud', children = {button{x = 20, y = 20, w = 60, h = 60, returnValue = 'PAUSE'}}}
+  local bf = frame{name = 'base', children = {hud, frame{name = 'notificationsFrame'}}}
+  bf:onEntry()
+  mm._baseFrame = bf
+  mm.getRoot = function() return hud end
+  isInGameMode = function() return true end
+  events = {EID_LEVEL_RESTART_CLICKED = 'EID_LEVEL_RESTART_CLICKED'}
+  local queued
+  GameSystem.eventManager = {queueEvent = function(self, e) queued = e end}
+  local r = items_of(__abs.frame(4, 0, 0, 1, 0))
+  check(queued and queued.id == 'EID_LEVEL_RESTART_CLICKED' and r.req:find('X:_the_level_restarts', 1, true),
+        'restart: no button, the pause page\'s event (' .. tostring(queued and queued.id) .. ')')
+  hud:addChild(button{x = 300, y = 20, w = 60, h = 60, returnValue = 'RESTART_LEVEL'})
+  queued = nil
+  local f = {} for w in __abs.frame(4, 0, 0, 1, 0):gmatch('%S+') do f[#f + 1] = w end
+  check(not queued and tonumber(f[13]) > 0, 'restart: a button on the screen is tapped')
+  mm._baseFrame, mm.getRoot, isInGameMode, events, mm.eventManager, GameSystem.eventManager =
+    saved[1], saved[2], saved[3], saved[4], saved[5], saved[6]
 end
 
 print(__abs.dump())

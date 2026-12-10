@@ -5,7 +5,7 @@
 #---------------------------------------------------------------------------------
 APP_TITLE    := Angry Birds Space
 APP_AUTHOR   := aks796, Rovio Entertainment
-APP_VERSION  := 1.0.0
+APP_VERSION  := 1.1.0
 TARGET       := abspace_nx
 PORT_PAYLOAD := abspace_nx
 LAUNCHER_SOURCES :=

@@ -132,7 +132,7 @@ typedef struct {
   float sling_x, sling_y;/* the slingshot's rest point, screen */
   float pull;            /* full pull, screen pixels */
   int special;           /* the flying bird's power is still unused */
-  int aiming;            /* a bird is held (touch or ours) */
+  int aiming;            /* a bird is held (touch or ours); 2: ours, with the pull set (abs_lua_set_aim) */
   char sig[24];          /* the screen or popup on top: changes with it */
   int carousel;          /* the planet carousel is on screen (2: turning) */
   int mm;                /* the main menu: 1 on screen, +2 its left tab open, +4 its right one */
@@ -158,6 +158,7 @@ enum {
   ABS_CMD_SPIN_LEFT,         /* the planet carousel: the left planet to the middle */
   ABS_CMD_SPIN_RIGHT,        /* ... the right one */
   ABS_CMD_POWERUPS,          /* a level's power-ups bar (bottom left): open / fold it */
+  ABS_CMD_CAMERA_DEFAULT,    /* Y: the game's camera (the flying bird, the slingshot, the starting zoom) */
 };
 void abs_lua_command(int cmd);
 #define ABS_CMD_ARG(cmd, n) ((cmd) + (n) * 256) /* a command with a number (abs_ctl.lua A.frame) */
@@ -166,6 +167,10 @@ void abs_lua_command(int cmd);
 void abs_lua_set_analog(float x, float y, float zoom);
 void abs_lua_frame_tick(void);                  /* once per update, before nativeUpdate */
 void abs_lua_set_focus(int id);                 /* the focused item: brought into view */
+/* The controller's pull while its finger holds the bird (on: 1), in
+ * stretches of the band on the screen's axes: the script makes it the
+ * game's aiming cursor, in physics units (abs_ctl.lua hook_aim). */
+void abs_lua_set_aim(int on, float ax, float ay);
 
 /* ---------------------------------------------------------- abs_overlay.c */
 /* Drawing over the game's frame (GLES2, the engine's state kept). */

@@ -538,3 +538,226 @@ No bugs found. `tools/mbedtls/abs_mbedtls_user_config.h`: TLS 1.2 client only; `
   emulation stopped presenting frames, so the self-test is skipped there (`source/dcr_sched.c`).
 - On Apple silicon (16 KiB host pages) it can alias pages only at the same offset within a host
   page; `find_free_range` (`source/crt0_reloc.c`) keeps aliases congruent modulo 64 KiB.
+
+### October 2026 update (from abforever_nx)
+
+- **Finger swipes on level-selection pages.** The controller's focus id went
+  to the script while the touchscreen was in use, and `reveal()` turned the
+  page back to the focused level after every swipe. The focus is no longer
+  sent while the touchscreen is in use; the first button press after it puts
+  the focus on the button on the screen nearest where it was
+  (`nearest_visible`), and the page stays where the finger left it.
+  `screen_changed` also drops a page turn left waiting by a push past the old
+  screen's last button (abforever_nx found that one on its Golden Eggs).
+- **Eggsteroid S (Bonus279).** `game.lua`'s `initializeGame` stores it unlocked
+  when `deviceModel == 'android'` and the lower-cased `deviceManufacturer`
+  holds "samsung"; levelOrder's `deviceRestrictions = {'samsung'}` and the
+  Eggsteroids level selection's `supportedManufacturer` compare it exactly.
+  The engine sets `deviceManufacturer` from `Build.MANUFACTURER`, now
+  "samsung" (`abs_java.c`; BRAND too). MODEL stays "Switch": no script reads
+  it. `settingsWrapper.isSamsungContentUnlocked` is never called. The
+  level's next button opens SAMSUNG_URL, already one of the link popups.
+- **Full power from the stick.** The pull is clamped to `max_length` (5.4)
+  and the impulse scales with it, so full power needs a pull of at least one
+  stretch. The stick's travel ran up to 1.02 stretches only at a reading of
+  1.0, which sticks seldom give (a Joy-Con tops out near 0.9, less on the
+  diagonals): a full push fired a few percent short, plain in the gravity
+  fields. Past `AIM_FULL` (0.85 of the travel beyond the dead zone) it is now
+  1.04 stretches. Also: on phones `slingshot.lua`'s aiming aid launches from
+  where the finger was at least 0.1 s before it lifted
+  (`g_aimingAidCursor.lastFramesPositions`), so a pull that moved in that time
+  fired short. A releases at once when the pull has stood still for
+  `AIM_STILL_NS` (0.13 s), else holds it there until it has.
+- **Videos.** YouTube now serves the separate streams (every video size and
+  every audio format; the ANDROID and IOS clients alike) only for about the
+  first minute of a video: past that, every range is HTTP 403. Playing on, or
+  seeking past it, broke the video off ("the download broke off"); the
+  "fast-forwarded too much" report. FFmpeg was not involved. The 360p file
+  (itag 18) is still served whole, so YouTube videos now play from it, fetched
+  in ranges (its size from a HEAD request: the player answer leaves it out).
+  The split streams are kept for a video without it. `tools/test_video.c` has
+  a run of 25 pushes to the end and back; both test videos pass it on the Mac.
+- **One Joy-Con.** The pad is read through the runtime's `rt_pad_read` (the
+  sideways hold's buttons and stick), as in the other ports.
+- **game.apk.** The APK role adopts the file (`RT_APK_ADOPT`), as the other
+  ports do.
+
+### October 2026 update, second round (hardware report)
+
+- **Still short in gravity fields.** `calculateImpulseVectorForBird` clamps
+  the pull at 10 (2.5 / 0.25), not at the band's 5.4: the aiming cursor is
+  never clamped (only the band's picture is), so a phone's finger drawn on
+  past the band's end keeps adding power, to 1.85 band lengths. The stick's
+  full push went to 1.04 band lengths, 54% of full power; open space only
+  slows such a shot, a gravity field bends it down short. The stick's travel
+  now runs from the cancel limit to `PULL_FULL` (10 / 5.4 x 1.02), and the
+  D-pad's power steps reach it too. The touch can land off the screen then;
+  each launch logs the pull, its share of full power and the touch.
+- **Launched without A.** `slingshot.lua`'s release cancels by the aiming
+  cursor (at least 0.1 s old), not by where the finger is. Letting go of the
+  stick (or B) brought the pull back to the slingshot in about six updates
+  and lifted at once: the cursor 0.1 s back was still far out, and the bird
+  flew. Back at the slingshot the finger now stays `AIM_STILL_NS` before it
+  lifts.
+- **The time bar flickered.** `abs_ov_yuv` with the picture already up bound
+  the planes on units 0, 1, 2 and left unit 2 active; the bar's text then
+  bound its texture to unit 2 and was drawn with the Y plane from unit 0:
+  garbled, flickering with the pictures. Unit 0 is made active after it.
+- **Sound and pictures apart.** One file with both (the 360p file) was read
+  in its order and decoded only while there was room for a picture (six,
+  0.2 s): its sound, a little behind its pictures in the file, ran dry, and
+  the mixer's silence put it further and further behind (-196, -274 ms on
+  the Mac). Now its sound is decoded as it is read and its pictures' packets
+  wait in a queue (`step_one`, `VQ_MAX`). And the pictures' clock follows the
+  sound as heard (`follow_sound`: the ring's first sample time + samples
+  taken + time since, less audout's 64 ms queue) instead of the console's
+  clock alone; `[video] a/v:` lines every 10 s say how far apart they were
+  (on the Mac: about -60 ms at each start, then within a few ms).
+- **720p, then 360p.** The player starts on the split 720p streams and keeps
+  the 360p file ready (`src[2]`, fetched once the 720p plays). A seek, or the
+  reader coming to the pieces YouTube refuses (`refused_from`: a 403 after
+  fresh links, or a download that will not come), goes over to the 360p file
+  at that time (`switch_to_prog`): the decoders and formats are opened anew,
+  the picture on screen stays until the first 360p one (pictures carry their
+  own size), and the clock starts again with it. On the Mac (PLAY_ON=1)
+  720p played to 57 s of a 267 s video and went on in 360p by itself.
+  `tools/test_video.c` now pulls sound by the time gone, as audout does.
+
+### October 2026 update, third round (hardware report)
+
+- **10 fps after the switch to 360p.** The pictures' buffers are sized for
+  the 720p stream, and the 360p pictures went in with its 1280-wide rows.
+  `abs_overlay.c` sends rows wider than the picture to the texture one at a
+  time: 360 + 180 + 180 `glTexSubImage2D` calls a picture, each waiting on
+  the GPU, and every frame of the game took about 185 ms. `put_picture` now
+  packs the rows at the picture's own width (one call a plane), and
+  `tools/test_video.c` checks it. The sound ring is also published once per
+  decoded frame instead of once per sample.
+- **Launches: not as smooth as Forever, and a light push cancelled.** In
+  that level the band was 25 pixels long on the screen (`[level]` lines), so
+  the cancel limit (3 units) and the stick's lightest shot (3.15) were less
+  than a pixel apart, and the camera moved under the finger between the
+  port's look and the game's. `slingshot.lua` shoots from
+  `g_aimingAidCursor.cursorToUse`, made each update by
+  `slingshot.update_aiming_aid_cursor`, and `DefaultMode.handleInputLogic`
+  calls that before `update_drag` and `release`. `abs_ctl.lua` wraps it:
+  while the controller holds the bird, the stick's pull (sent each update,
+  `abs_lua_set_aim`, in stretches of the band on the screen's axes) becomes
+  the cursor in physics units, through `physicsToScreenTransform`'s axes, so
+  mirrored levels work too. The pull is kept until the release takes it.
+  The report's `aiming` is 2 when it was applied; A then lets go at once,
+  and a let-go lifts as soon as the bird is back. Without the hook, the old
+  path (wait for the aiming aid) stays.
+- **The camera crept toward the slingshot.** `update_drag` calls
+  `moveToBirdCamera(300)` each update. The camera does not move during a
+  drag (`ignoreCameraMovement`), but the sweep shows once the bird is let
+  go, so every cancel moved the view a little. While the controller holds
+  a bird, `moveToBirdCamera` does nothing. A finger's grab is unchanged.
+- **The Lazer bird's hand did not come.** After a launch the stick was
+  still pushed and the report still showed the bird on the slingshot, so
+  the port took it again: a touch while a bird flies is its power. As in
+  Forever (`launched`), no grab until the stick rests, and not for 0.4 s.
+- **Y: the game's camera** (from Forever): a bird in the air is followed,
+  else the slingshot's view, and at the slingshot the starting zoom
+  (`currentZoomedScale` at the larger of the two ends' scales, as the
+  level's start sets it). The power-ups bar moved to -, and holding -
+  calls the Space Eagle.
+- **The Eggsteroids opened on page 2.** Two things can do that. The game
+  opens a level selection at `SettingsWrapper:getLastLevelPage(folder)`,
+  the page of the last level started there. The port also kept one focus
+  memory for every level selection (the screen's name was the same), put
+  the focus near where it had been in another episode, possibly on another
+  page, and turned to it. Level selections are now named per episode
+  (`L<folder>`), a focus brought back from memory stays on the screen, and
+  the focused button is brought into view only after the player has moved
+  it. The Eggsteroids open on their first page when come to from the
+  planets (back from one of their levels, on its page). `debug.log` says
+  which page each level selection opened at and why each page turned.
+- **Popups.** Deep Impact now has url.lua's own picture,
+  `BLOCK_MINER_NASAGEAR2` (EGGSTEROID_INGAME_ROVERS, like the rovers').
+  Eggsteroid S's level-end button (`SAMSUNG_URL`, "Visit Samsung GALAXY Note
+  site!", the galaxyvideo link) got the generic link popup. It now has its
+  own, with the Galaxy Note video (e1D34AIuXiY). The rovers' and Deep
+  Impact's links went to NASA web pages, not videos; their popups now play
+  NASA's own: Phoenix yfokc0xdKJU, Spirit F1bfawJoPJ8, Opportunity
+  1Ll-VHYxWXU (NASA JPL), Viking uhpQ670XGaM (NASA), Pathfinder 3E9BcdFYENg
+  (JPLraw's animation reel), Deep Impact 62ViFp5R_CE (NASA Video's
+  encounter animation), Dawn a3NF-r98y1M and Orion jrDv0OdMt5s (NASA),
+  OSIRIS-REx O8R2hsoIgTc (NASA Goddard). Each was checked with
+  `tools/test_video.c`.
+- **From Forever, in the menus:** A holds the button down while it is held
+  and the game acts on the release. The D-pad repeats too, and holding the
+  stick or D-pad gets quicker (300 ms, then 130 ms down to 50 ms; the
+  planets keep their own pace). R is the next page. B on the pause page
+  goes back to the level.
+
+### October 2026 update, fourth round (hardware report)
+
+- **Buttons that took two presses.** The A press was dropped when the
+  screen could not take it yet. The script reports a level-selection page as
+  turning until its camera rests, and the menus then held still and ignored
+  A. A focused level on a page still sliding in was not visible, and a busy
+  screen (`allowInput` off during a transition) answered nothing. A push
+  onto the next page and a quick A did nothing. On the planets, a press
+  while they still turned stopped them between two planets
+  (`EpisodeSelection`: the press stops the animator, the release picks what
+  is under the finger), so it picked nothing. Such a press now waits
+  (`press_wait`): on the same screen, once the focused button is on it, the
+  page or planets at rest, up to 1.5 s, as a tap if A was let go meanwhile.
+  It is dropped if another screen comes. The game's own two-press case
+  stays: at a level's end, the first press after a completed mission runs
+  the mission check (`MissionSystem.blockInput`), and the buttons wait for
+  the mission panel to close.
+- **Popups without the ring.** A popup counts as covering the screen when
+  its handler answers every touch (asked with one far off the screen).
+  Popups whose handler is `ui.Frame`'s only pass touches on, and were not
+  seen: New Horizons' network popup among the game's. The screen under them
+  kept the focus, and A pressed a button the popup hid. Now any child of the
+  menu manager's `notificationsFrame` (the popups' frame) with buttons of
+  its own hides what is under it. One without buttons (a toast) does not.
+- **debug.log** now names each screen by its frame (`name:address`, the
+  name or the game's class), with its button count and where the focus went,
+  and logs each A press (the button's id and place), each wait or drop, and
+  B. The next report can name the screen that misbehaves.
+- **The aimed power's hand** (the Lazer bird) ran off to the left the moment
+  it came out: the stick that pulled the bird back was still pushed. It now
+  stays at the bird until the stick has come back to the middle
+  (`pcur_wait`), and is drawn at 0.7 of the cursor's size
+  (`AIM_HAND_SCALE`), as in Angry Birds Forever's port.
+
+### October 2026 update, fifth round (hardware report)
+
+- **The rating prompt** ("If you like Angry Birds Space, please rate it.
+  Thanks!": Remind me later / No, thanks / Rate now, the engine's Apprater
+  through AlertDialogWrapper) is the one dialog with three buttons:
+  `abs_dialog_show` answers it with the neutral button, "No, thanks" (the
+  game stops asking), without showing it. The dialogs' left / right went
+  the wrong way (the buttons stand right to left, Android's order), and the
+  stick did nothing (`stick_lr`): "the controller couldn't get to No,
+  thanks".
+- **The skip button at a level's end.** SkipButton shows the moment
+  `levelCompleted` is set, and the script then reports the level's end:
+  but with a bird still held the controls stayed the level's until the
+  stick was let go. Now a bird held when the level ends (or a popup or the
+  pause page comes) goes back at once -- the pull to nothing, the finger
+  lifted the update after (`end_drop`) -- and the ring goes to the skip
+  button as it appears.
+- **X held did not restart.** The command tapped the HUD's restart button,
+  and Space HD 2.2.14 has none (only the pause page's, `RESTART_LEVEL`).
+  Now, without one on the screen, the script queues what that button
+  queues, `EID_LEVEL_RESTART_CLICKED` (from 'Pause'): GameScene restarts the
+  level from anywhere in it (`setLevelLoadingAfterRestartFromPauseMenu`).
+- **A flick let go still moved the camera.** Two moves, both the game's own
+  sweeps to the slingshot. (1) DefaultMode counts a touch let go within
+  15/480 of the screen's width of where it came down as a tap, and a single
+  tap (after 0.25 s, the view at the target, no power waiting) runs
+  `moveToBirdCamera` from GameScene -- with the bird no longer selected, so
+  the wrapper that keeps the camera still while the controller aims let it
+  through. A flick under the cancel limit is just that: the finger goes back
+  to the grab point and lifts. Now, while the controller holds a bird, the
+  `update_aiming_aid_cursor` wrapper clears `tapStarted` / `tapCount`
+  (DefaultMode sets them first in the update, then calls it, then checks on
+  the release). (2) `update_drag` calls `moveToBirdCamera(300)` from the
+  touch's first update, and the script heard of the controller's aim only
+  after the touch: now `abs_input` tells it an update before the finger
+  comes down (`grab_ready`).

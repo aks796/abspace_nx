@@ -10,7 +10,7 @@ An unofficial Nintendo Switch wrapper for the Android version of
 **Angry Birds Space HD**.
 
 [![Switch](https://img.shields.io/badge/Nintendo_Switch-Homebrew-E60012?style=for-the-badge&logo=nintendoswitch&logoColor=white)](#)
-[![Version](https://img.shields.io/badge/Version-1.0.0-4C8BF5?style=for-the-badge)](#)
+[![Version](https://img.shields.io/badge/Version-1.1.0-4C8BF5?style=for-the-badge)](#)
 [![AArch32](https://img.shields.io/badge/AArch32-32--bit-6A1B9A?style=for-the-badge)](#)
 
 </div>
@@ -34,10 +34,13 @@ wrapper reads everything from it.
 Additions over the Android version:
 
 * Controller support for levels and menus, and a hand cursor.
-* The shop is free, and the Froot Loops Bloopers episode (US-only on phones)
-  is available.
+* The shop is free, the Froot Loops Bloopers episode (US-only on phones) is
+  available, and so is Eggsteroid S, the Eggsteroids level that only Samsung
+  phones had.
 * The game's web links open popups about their topic, with the linked videos
-  streamed from YouTube when the console is online.
+  streamed from YouTube when the console is online. Links that went to NASA's
+  web pages (the Mars rovers, Deep Impact, Dawn, OSIRIS-REx, Orion) play
+  NASA's own videos.
 * The two worlds of [Angry Birds Orbital Escapade](https://gamejolt.com/games/OrbitalEscapade/1016788)
   by ShadowBird81, Vege-toids and Omelettification, as two more planets when
   the mod is on the SD card.
@@ -58,10 +61,11 @@ cursor. The touchscreen works as on a phone.
 | **B** | Let go of the bird | Back |
 | **Right Stick** | Move the camera; up/down zoom | Hand cursor |
 | **L** | Camera: slingshot or target | Previous page |
+| **R** | Switch control scheme | Next page |
 | **ZL / ZR** | Zoom out / in | Previous / next page |
 | **X (hold)** | Restart the level | |
-| **Y** | Open or fold the power-ups bar | |
-| **-** | Space Eagle | |
+| **Y** | The game's camera; again at the slingshot: the starting zoom | |
+| **-** | Open or fold the power-ups bar; hold: Space Eagle | |
 | **+** | Pause, resume | Resume |
 
 Cursor controls (Angry Birds Reloaded style), after **R** in a level:
@@ -76,6 +80,27 @@ Cursor controls (Angry Birds Reloaded style), after **R** in a level:
 | **-** | Gyro pointing on or off |
 | **D-Pad Up / Down** | Hand speed |
 | **USB mouse** | Moves the hand, left button touches |
+
+The left stick pulls the bird the way it points, as in Angry Birds Trilogy,
+and a full push is full power. **A** launches at once. Letting go of the stick
+(or **B**) puts the bird back, and the camera stays where it is while you aim.
+For a power used at a spot (the Lazer bird's dash), a small hand comes out at
+the bird: once the stick is back in the middle, move it with the left stick and
+press **A** to use the power there.
+
+In the menus, **A** pushes the button in while it is held and the game acts
+when it is let go, as under a finger. Holding the stick or D-Pad moves faster
+the longer it is held. **B** on the pause page goes back to the level. The
+Eggsteroids open on their first page when you come from the planets.
+
+One Joy-Con held sideways works as well: its four buttons are A, B, X and Y,
+SL and SR are L and R, its + or - pauses, and pressing the stick in zooms out.
+It has no right stick, D-Pad or second +/- button: the camera is moved with
+**L** and **Y**, and the power-ups and the Space Eagle are opened from the
+touchscreen.
+
+In the 32-bit NRO, holding **+** and **-** together for a second closes the
+game and goes back to sphaira (or to the HOME menu, from its icon).
 
 Holding the stick on the planet screen keeps the planets turning, faster the
 longer it is held. Videos in the popups: **A** pause, **B** stop, left stick
@@ -111,14 +136,17 @@ FFMPEG_SRC=/path/to/ffmpeg-7.1.1 tools/ffmpeg/build.sh
 ```
 
 Compile the 32-bit program (`abspace_nx.nsp`) and the launcher
-(`launcher/abspace_nx.nro`, which carries the program in its RomFS):
+(`launcher/abspace_nx.nro`, which carries the program in its RomFS), or the
+game as a 32-bit NRO (`abspace_nx.nro`):
 
 ```bash
 ./build.sh
 launcher/build.sh
+./build.sh nro
 ```
 
-Or build both and lay out the SD card in `SD_CARD/` and `SD_CARD.zip`:
+Or build all three and lay out both SD cards, `SD_CARD/` (the launcher) and
+`SD_CARD_NRO/` (the 32-bit NRO), with their zips:
 
 ```bash
 tools/package_sd.sh
@@ -135,6 +163,17 @@ library changes and porting notes.
 
 Requirements: a Switch with Atmosphère and sphaira.
 
+There are two downloads. Both run the same game from the same folder, with
+the same saves:
+
+* `abspace_nx.zip`: a launcher NRO, which installs the game program for its
+  forwarder's icon. It works with any sphaira.
+* `abspace_nx_nro.zip`: the game itself as a 32-bit NRO. It needs a sphaira
+  that runs 32-bit NROs (hbl32), and then starts from sphaira's Homebrew list
+  or from a forwarder, with no launcher.
+
+### The launcher
+
 Create this folder on the SD card and put both files in it:
 
 ```text
@@ -143,8 +182,9 @@ sd:/switch/abspace_nx/
 └── com.rovio.angrybirdsspaceHD_2.2.14.apk
 ```
 
-The APK's file name does not matter as long as it ends in `.apk`. The wrapper
-picks the APK that holds the game's library.
+The APK's file name does not matter. The wrapper picks the APK that holds the
+game's library and renames it `game.apk`. A newer APK copied in later takes
+its place, and the old one is kept as `game.apk.previous`.
 
 1. In sphaira: **Homebrew > Angry Birds Space > Install Forwarder**.
 2. Launch the new **Angry Birds Space** icon on the HOME menu. The first
@@ -152,8 +192,8 @@ picks the APK that holds the game's library.
    `sd:/atmosphere/contents/`), restarts, and unpacks the game's library from
    the APK. It shows its progress on screen.
 
-A 32-bit program cannot run as an NRO, since hbloader is 64-bit. The NRO is a
-launcher that installs the game program for its forwarder's icon.
+hbloader is 64-bit, so here the NRO is a launcher that installs the 32-bit
+game program for its forwarder's icon.
 
 To update, replace `abspace_nx.nro`. The game installs the newer build itself
 and restarts. To undo, delete the `exefs.nsp` the launcher wrote.
@@ -162,6 +202,24 @@ Updating from a build that used `sd:/switch/abspace/`: copy `abspace_nx.nro`
 into that old folder and start the game from its usual icon. It updates
 itself, then moves the APK, settings, saves, videos and mod into
 `sd:/switch/abspace_nx/`. The old `AngryBirdsSpace.nro` stays behind.
+
+### The 32-bit NRO
+
+Put `abspace_nx.nro` and the APK in `sd:/switch/abspace_nx/` as above.
+
+1. Start **Angry Birds Space** from sphaira's Homebrew list. For a HOME menu
+   icon: **Homebrew > Angry Birds Space > Install Forwarder**.
+2. The first start unpacks the game's library from the APK, with its
+   progress on screen.
+3. Hold **+** and **-** for a second to close the game and go back to sphaira.
+
+To update, replace `abspace_nx.nro`.
+
+Moving from the launcher: delete the old **Angry Birds Space** icon (System
+Settings > Data Management > Manage Software) and its folder in
+`sd:/atmosphere/contents/`, which `sd:/switch/abspace_nx/title_id.txt` names.
+Then copy the new `abspace_nx.nro` over the old one. The APK, settings and
+saves stay where they are.
 
 ### Angry Birds Orbital Escapade
 
@@ -179,7 +237,7 @@ wrapper removes the files its two worlds do not use, leaving about 22 MB.
 ```text
 sd:/switch/abspace_nx/
 ├── abspace_nx.nro
-├── <your APK>
+├── game.apk
 ├── config.ini
 ├── libAngryBirdsSpace.so
 ├── classes.txt
@@ -202,7 +260,13 @@ Froot Loops Bloopers episode, the link popups with streamed videos, and the
 Orbital Escapade worlds work on hardware.
 
 Rovio's online services are offline: accounts, cloud saves, news and ads do
-not work. The mod's changes to the PC game's own levels are not used.
+not work, and the prompt asking you to rate the game is turned off. The mod's
+changes to the PC game's own levels are not used.
+
+Streamed videos start in 720p. YouTube now serves 720p only for about the
+first minute of a video, so after that, or as soon as you skip back or
+forward, the video carries on from its 360p version, which plays and seeks
+to the end.
 
 The wrapper is built for **Angry Birds Space HD 2.2.14** for Android,
 armeabi-v7a. Other versions have not been tested. With another version the
