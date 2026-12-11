@@ -215,11 +215,15 @@ Put `abspace_nx.nro` and the APK in `sd:/switch/abspace_nx/` as above.
 
 To update, replace `abspace_nx.nro`.
 
-Moving from the launcher: delete the old **Angry Birds Space** icon (System
-Settings > Data Management > Manage Software) and its folder in
-`sd:/atmosphere/contents/`, which `sd:/switch/abspace_nx/title_id.txt` names.
-Then copy the new `abspace_nx.nro` over the old one. The APK, settings and
-saves stay where they are.
+Moving from the launcher: delete the old version in sphaira (1.1.3 or newer)
+with **Homebrew > Angry Birds Space > Options > Delete**, and say yes to
+deleting its forwarder. That removes the old NRO, its `exefs.nsp` and its icon.
+Then copy the new `abspace_nx.nro` into `sd:/switch/abspace_nx/`. The APK,
+settings and saves stay where they are.
+
+If the new NRO was already copied over the old one, the old icon still starts
+the old version. Delete its `exefs.nsp` in sphaira under **Homebrew Options >
+32-bit Programs**, then install the forwarder again.
 
 ### Angry Birds Orbital Escapade
 
